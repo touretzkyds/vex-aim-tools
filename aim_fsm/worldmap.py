@@ -245,6 +245,7 @@ class WorldMap():
         self.name_counts = dict()  # For generating new object names
         self.last_held_time = -1
         self.visibility_paused = False
+        self.prompt_hooks = []  # Functions that generate strings for get_prompt
 
     def __repr__(self):
         with self._lock:
@@ -781,7 +782,7 @@ class WorldMap():
 
 
 
-################ GPT interface ################
+################ LLM interface ################
 
     def get_prompt(self):
         with self._lock:
@@ -823,7 +824,9 @@ class WorldMap():
             landmark_ids = list(self.robot.particle_filter.sensor_model.landmarks.keys())
             if landmark_ids:
                 for id in landmark_ids:
-                    prompt += f'{id} is a navigation landmark.'
+                    prompt += f'{id} is a navigation landmark.\n'
             else:
-                prompt += 'There are currently no navigation landmarks.'    
+                prompt += 'There are currently no navigation landmarks.\n'
+            for hook in self.prompt_hooks:
+                prompt += hook()
             return prompt

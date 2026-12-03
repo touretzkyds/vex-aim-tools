@@ -77,14 +77,14 @@ class CNextTrans(CSFEventBase):
         super().__init__(CompletionEvent,count)
 
     def fire(self, event=None):
-        super().fire(Iterate.NextEvent())
+        super().fire(Iterate.NextEvent(self))
 
 
 class NextTrans(Transition):
     """Transition sends a NextEvent to its target nodes to advance an iterator."""
     def start(self, event=None):
         super().start()
-        self.handle = self.robot.loop.call_soon(self.fire, Iterate.NextEvent())
+        self.handle = self.robot.loop.call_soon(self.fire, Iterate.NextEvent(self))
 
 
 class SayDataTrans(Transition):
@@ -221,12 +221,17 @@ class HearTrans(PatternMatchTrans):
 
 
 class OpenAITrans(Transition):
+    def __init__(self, annotation=None):
+        super().__init__()
+        self.annotation = annotation
+
     def start(self):
         if self.running: return
         super().start()
         self.robot.erouter.add_listener(self, OpenAIEvent, None)
 
     def handle_event(self,event):
+        event.annotation = self.annotation
         super().handle_event(event)
         self.fire(event)
 

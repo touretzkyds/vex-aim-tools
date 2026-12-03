@@ -77,7 +77,17 @@ new_preamble = f"""
   The only emotions you can act out this way are these five: 'happy', 'sad', 'silly',
    'angry', or 'excited'.
 
-  VISUAL SEARCH SECTION.
+  # TASK CONTROL SECTION
+  If told to stop while performing a task, output the string "#abort" without the quotes.
+  If the user asks you to perform a task and then, while you are performing it, they change
+    their mind and want you to do something else, output "#abort" and then the steps for
+    the new task.
+  If you are asked to wait for an interval, or to do something for a certain amount of time
+    and then do something else, output "#wait N" to time the interval, where N is the number of
+    seconds. For example, "glow red for 5 seconds then glow green" would result in a #glow action
+    followed by "#wait 5" followed by the second #glow action.
+
+  # VISUAL SEARCH SECTION.
   To look around for an object that is not currently visible, output
    "#search X".  This turns in place, pausing to look, until X becomes visible,
    and gives up after one full rotation.  Use "#search" whenever you are asked
@@ -226,6 +236,7 @@ class Celeste(StateMachineProgram):
                          launch_worldmap_viewer=True,
                          launch_particle_viewer=True,
                          launch_path_viewer=True)
+        self.robot.world_map.prompt_hooks.append(self.get_task_list)
 
     def picked_up_character(self):
         self.robot.gpt_note_for_later("You have been picked up.")
@@ -240,6 +251,19 @@ class Celeste(StateMachineProgram):
         self.picked_up_handler = self.picked_up_character
         self.put_down_handler = self.put_down_character
         super().start()
+
+    def get_task_list(self):
+        disp = self.children['dispatch']
+        tasks = disp.tasks
+        index = disp.index
+        if tasks is not None and index is not None and len(tasks) > 0:
+            numbered_tasks = [f'Task-{i+1}: {tasks[i]}' for i in range(len(tasks))]
+            task_list = f'The task list is: {numbered_tasks}. The current task is Task-{index}.'
+        else:
+            task_list = 'There are no active tasks.'
+        print(f'{task_list=}')
+        return task_list
+        
 
     class LooseSpec(ObjectSpecNode):
         """Spec lookup for names coming from GPT, so they are untrusted:
@@ -265,27 +289,52 @@ class Celeste(StateMachineProgram):
 
     class CheckResponse(StateNode):
         def start(self, event):
+            dispatch_node = self.parent.children['dispatch']
             super().start(event)
+            print(f'CheckResponse: {event.response=} {event.annotation=}')
+            annotation = event.annotation
             response_string = event.response
             lines = list(filter(lambda x: len(x)>0, response_string.split('\n')))
+            # check for abort command
+            if lines and lines[0] == "#abort":
+                print(f'Aborting {lines=}')
+                add_to_transcript(f'Actions: {lines[0]}')
+                lines.pop(0)
+                for child in self.parent.children.values():
+                    if child is not self and child.running:
+                        child.stop()
+                self.robot.abort_all_actions()
+                dispatch_node.index = None
+                dispatch_node.tasks = []
+                if len(lines) == 0:
+                    self.post_failure()
+                    return
+            elif lines == ["#noaction"]:
+                print(f'Failing for {lines=}')
+                self.post_failure()
+                return
             # If the response contains any #command lines then convert
             # raw text lines to #say commands.
             if any((line.startswith('#') for line in lines)):
                 commands = [line if line.startswith('#') else ('#say ' + line) for line in lines]
-                non_speech_commands = [line  for line in lines if line.startswith('#')]
-                if commands != ["#noaction"]:
-                    print(commands)
-                    add_to_transcript(f'Actions: {non_speech_commands}')
-                self.post_data(commands)
-            # else response is a pure string so just speak it in one gulp
+                non_speech_commands = [line for line in lines if line.startswith('#')]
+                add_to_transcript(f'Actions: {non_speech_commands}')
+                if dispatch_node.add_tasks(commands):
+                    self.post_failure()  # added to active task list so nothing to do here
+                else:
+                    self.post_data(commands)  # start a fresh task list
             else:
-                self.post_data(response_string)
+                # else response is a pure string so just speak it in one gulp
+                if annotation == "failure":
+                    self.post_data(SpeakFailure.FailureText(response_string))
+                else:
+                    self.post_data(response_string)
 
     class CmdShutdown(StateNode):
         def setup(self):
             #             Say("Goodbye") =C=> ParentCompletes()
             
-            # Code generated by genfsm on Sun Oct 25 15:15:33 2026:
+            # Code generated by genfsm on Thu Dec  3 03:21:18 2026:
             
             say1 = Say("Goodbye") .set_name("say1") .set_parent(self)
             parentcompletes1 = ParentCompletes() .set_name("parentcompletes1") .set_parent(self)
@@ -330,6 +379,20 @@ class Celeste(StateMachineProgram):
                 self.post_failure()
                 return
             self.robot.openai_client.note_for_later(contents)
+            self.post_completion()
+
+
+    class CmdWait(StateNode):
+        def start(self,event):
+            super().start(event)
+            print(event.data)
+            try:
+                delay = float((event.data.split(' '))[1])
+            except:
+                delay = 0
+            self.set_polling_interval(delay)
+
+        def poll(self):
             self.post_completion()
 
 
@@ -535,7 +598,7 @@ class Celeste(StateMachineProgram):
             #             announce =C=> ParentCompletes()
             #             announce =F=> ParentCompletes()
             
-            # Code generated by genfsm on Sun Oct 25 15:15:33 2026:
+            # Code generated by genfsm on Thu Dec  3 03:21:18 2026:
             
             nearcheck = self.NearCheck() .set_name("nearcheck") .set_parent(self)
             backup = Forward(-50) .set_name("backup") .set_parent(self)
@@ -609,7 +672,7 @@ class Celeste(StateMachineProgram):
           #           drop =F=> ParentCompletes()
           #           drop =C=> ParentCompletes()
           
-          # Code generated by genfsm on Sun Oct 25 15:15:33 2026:
+          # Code generated by genfsm on Thu Dec  3 03:21:18 2026:
           
           drop = Drop() .set_name("drop") .set_parent(self)
           parentcompletes4 = ParentCompletes() .set_name("parentcompletes4") .set_parent(self)
@@ -723,7 +786,7 @@ class Celeste(StateMachineProgram):
             # 
             #             complete: ParentCompletes()
             
-            # Code generated by genfsm on Sun Oct 25 15:15:33 2026:
+            # Code generated by genfsm on Thu Dec  3 03:21:18 2026:
             
             dispatch = self.SendAction() .set_name("dispatch") .set_parent(self)
             acthappy1 = ActHappy() .set_name("acthappy1") .set_parent(self)
@@ -778,6 +841,52 @@ class Celeste(StateMachineProgram):
         self.text = event.data
         super().start(event)
         
+
+    class SpeakFailure(Say):
+        class FailureText():
+            def __init__(self, text="No abort text"):
+                self.text = text
+        def start(self,event):
+            if isinstance(event, DataEvent) and isinstance(event.data, FailureText):
+                self.text = event.data.text
+            else:
+                raise ValueError("Must be invoked with a DataEvent(FailureText(...))")
+            super().start(event)
+
+        
+    class IterateDispatch(StateNode):
+        """Iterates over the task lists; completes when done."""
+        def __init__(self):
+            super().__init__()
+            self.tasks = []
+            self.index = None
+
+        def start(self,event=None):
+            super().start(event)
+            print(f'IterateDispatch {event=} {self.tasks=}')
+            if isinstance(event, DataEvent):
+                self.tasks = event.data
+                self.iterator = self.tasks.__iter__()
+                self.index = 0
+            elif not isinstance(event, Iterate.NextEvent):
+                raise ValueError(f'{self} not entered via Next or CNext transition: {event}')
+            try:
+                value = next(self.iterator)
+                self.index += 1
+            except StopIteration:
+                self.index = None
+                self.post_completion()
+                return
+            self.post_data(value)
+
+        def add_tasks(self, new_tasks):
+            "Returns true if there was already an active task list"
+            if self.index is not None:
+                self.tasks += new_tasks
+                return True
+            else:
+                return False
+
     def setup(self):
         #         Print(f"{CHARACTER_NAME} version {CHARACTER_VERSION}") =N=>
         #           TagDetection(True) =T(2)=>
@@ -790,15 +899,18 @@ class Celeste(StateMachineProgram):
         #         loop =T(2)=> AskGPT("#autonomous") =OpenAITrans()=> check
         # 
         #         check: self.CheckResponse()
-        #         check =D(list)=> dispatch
+        #         check =D(list)=> {dispatch, loop}
         #         check =D(str)=> self.SpeakResponse() =C=> loop
+        #         check =D(self.SpeakFailure.FailureText)=> self.SpeakFailure() =CNext=> dispatch
+        #         check =F=> loop  # tasks added to active task list in dispatch
         # 
         #         reset_fsm: Say(["I'm awake", "state machine reset", "I'm back on the job",
         #                         "I'm ready for you", "You have my attention",
         #                         "I'm listening", "Let's go", "I'm back"]) =C=> loop
         # 
-        #         dispatch: Iterate()
+        #         dispatch: self.IterateDispatch()
         #         dispatch =D(re.compile('#noaction$'))=> StateNode() =Next=> dispatch
+        #         dispatch =D(re.compile('#wait '))=> self.CmdWait() =CNext=> dispatch
         #         dispatch =D(re.compile('#shutdown$')) => self.CmdShutdown() =CNext=> dispatch # still need the transition so stop() will be called
         #         dispatch =D(re.compile('#hang$'))=> self.CmdHang()
         #         dispatch =D(re.compile('#script '))=> script
@@ -828,7 +940,7 @@ class Celeste(StateMachineProgram):
         # 
         #         script: self.CmdScript()
         #         script =C=> Say("Script loaded") =CNext=> dispatch
-        #         script =F=> self.CmdFailed("I am unable to load that file") =OpenAITrans()=> check
+        #         script =F=> self.CmdFailed("I am unable to load that file") =OpenAITrans("failure")=> check
         #         script =T(5)=> StateNode() =Next=> dispatch  # safety
         # 
         #         turntoward: self.CmdTurnToward()
@@ -838,13 +950,14 @@ class Celeste(StateMachineProgram):
         #         pilottoobject: self.CmdPilotToObject()
         #         pilottoobject =CNext=> dispatch
         #         pilottoobject =PILOT(GoalUnreachable)=>
-        #             self.CmdFailed("The object %s is not reachable due to obstructions", lambda : pilottoobject.object_spec) =OpenAITrans()=> check
+        #             self.CmdFailed("The object %s is not reachable due to obstructions",
+        #                            lambda : pilottoobject.object_spec) =OpenAITrans("failure")=> check
         #         pilottoobject =F=>
         #             self.CmdFailed("The name '%s' is not a valid object name.", lambda : pilottoobject.object_spec) =OpenAITrans()=> check
         # 
         #         doorpass: self.CmdDoorPass()
         #         doorpass =CNext=> dispatch
-        #         doorpass =F=> self.CmdFailed("Doorpass failed for '%s'", lambda : doorpass.door_spec) =OpenAITrans()=> check
+        #         doorpass =F=> self.CmdFailed("Doorpass failed for '%s'", lambda : doorpass.door_spec) =OpenAITrans("failure")=> check
         # 
         #         pickup: self.CmdPickup()
         #         pickup =CNext=> dispatch
@@ -852,10 +965,10 @@ class Celeste(StateMachineProgram):
         # 
         #         search: self.CmdSearch()
         #         search =CNext=> dispatch
-        #         search =F=> self.CmdFailed(self.SEARCH_FAIL_MSG, lambda : search.object_spec) =OpenAITrans()=> check
+        #         search =F=> self.CmdFailed(self.SEARCH_FAIL_MSG, lambda : search.object_spec) =OpenAITrans("failure")=> check
         # 
         
-        # Code generated by genfsm on Sun Oct 25 15:15:33 2026:
+        # Code generated by genfsm on Thu Dec  3 03:21:18 2026:
         
         print1 = Print(f"{CHARACTER_NAME} version {CHARACTER_VERSION}") .set_name("print1") .set_parent(self)
         tagdetection1 = TagDetection(True) .set_name("tagdetection1") .set_parent(self)
@@ -866,11 +979,13 @@ class Celeste(StateMachineProgram):
         askgpt2 = AskGPT("#autonomous") .set_name("askgpt2") .set_parent(self)
         check = self.CheckResponse() .set_name("check") .set_parent(self)
         speakresponse1 = self.SpeakResponse() .set_name("speakresponse1") .set_parent(self)
+        speakfailure1 = self.SpeakFailure() .set_name("speakfailure1") .set_parent(self)
         reset_fsm = Say(["I'm awake", "state machine reset", "I'm back on the job",
                         "I'm ready for you", "You have my attention",
                         "I'm listening", "Let's go", "I'm back"]) .set_name("reset_fsm") .set_parent(self)
-        dispatch = Iterate() .set_name("dispatch") .set_parent(self)
+        dispatch = self.IterateDispatch() .set_name("dispatch") .set_parent(self)
         statenode1 = StateNode() .set_name("statenode1") .set_parent(self)
+        cmdwait1 = self.CmdWait() .set_name("cmdwait1") .set_parent(self)
         cmdshutdown1 = self.CmdShutdown() .set_name("cmdshutdown1") .set_parent(self)
         cmdhang1 = self.CmdHang() .set_name("cmdhang1") .set_parent(self)
         cmdforward1 = self.CmdForward() .set_name("cmdforward1") .set_parent(self)
@@ -895,7 +1010,8 @@ class Celeste(StateMachineProgram):
         turntoward = self.CmdTurnToward() .set_name("turntoward") .set_parent(self)
         statenode4 = StateNode() .set_name("statenode4") .set_parent(self)
         pilottoobject = self.CmdPilotToObject() .set_name("pilottoobject") .set_parent(self)
-        cmdfailed2 = self.CmdFailed("The object %s is not reachable due to obstructions", lambda : pilottoobject.object_spec) .set_name("cmdfailed2") .set_parent(self)
+        cmdfailed2 = self.CmdFailed("The object %s is not reachable due to obstructions",
+                           lambda : pilottoobject.object_spec) .set_name("cmdfailed2") .set_parent(self)
         cmdfailed3 = self.CmdFailed("The name '%s' is not a valid object name.", lambda : pilottoobject.object_spec) .set_name("cmdfailed3") .set_parent(self)
         doorpass = self.CmdDoorPass() .set_name("doorpass") .set_parent(self)
         cmdfailed4 = self.CmdFailed("Doorpass failed for '%s'", lambda : doorpass.door_spec) .set_name("cmdfailed4") .set_parent(self)
@@ -929,7 +1045,7 @@ class Celeste(StateMachineProgram):
         openaitrans2 .add_sources(askgpt2) .add_destinations(check)
         
         datatrans6 = DataTrans(list) .set_name("datatrans6")
-        datatrans6 .add_sources(check) .add_destinations(dispatch)
+        datatrans6 .add_sources(check) .add_destinations(dispatch,loop)
         
         datatrans7 = DataTrans(str) .set_name("datatrans7")
         datatrans7 .add_sources(check) .add_destinations(speakresponse1)
@@ -937,107 +1053,122 @@ class Celeste(StateMachineProgram):
         completiontrans16 = CompletionTrans() .set_name("completiontrans16")
         completiontrans16 .add_sources(speakresponse1) .add_destinations(loop)
         
+        datatrans8 = DataTrans(self.SpeakFailure.FailureText) .set_name("datatrans8")
+        datatrans8 .add_sources(check) .add_destinations(speakfailure1)
+        
+        cnexttrans1 = CNextTrans() .set_name("cnexttrans1")
+        cnexttrans1 .add_sources(speakfailure1) .add_destinations(dispatch)
+        
+        failuretrans8 = FailureTrans() .set_name("failuretrans8")
+        failuretrans8 .add_sources(check) .add_destinations(loop)
+        
         completiontrans17 = CompletionTrans() .set_name("completiontrans17")
         completiontrans17 .add_sources(reset_fsm) .add_destinations(loop)
         
-        datatrans8 = DataTrans(re.compile('#noaction$')) .set_name("datatrans8")
-        datatrans8 .add_sources(dispatch) .add_destinations(statenode1)
+        datatrans9 = DataTrans(re.compile('#noaction$')) .set_name("datatrans9")
+        datatrans9 .add_sources(dispatch) .add_destinations(statenode1)
         
         nexttrans1 = NextTrans() .set_name("nexttrans1")
         nexttrans1 .add_sources(statenode1) .add_destinations(dispatch)
         
-        datatrans9 = DataTrans(re.compile('#shutdown$')) .set_name("datatrans9")
-        datatrans9 .add_sources(dispatch) .add_destinations(cmdshutdown1)
-        
-        cnexttrans1 = CNextTrans() .set_name("cnexttrans1")
-        cnexttrans1 .add_sources(cmdshutdown1) .add_destinations(dispatch)
-        
-        datatrans10 = DataTrans(re.compile('#hang$')) .set_name("datatrans10")
-        datatrans10 .add_sources(dispatch) .add_destinations(cmdhang1)
-        
-        datatrans11 = DataTrans(re.compile('#script ')) .set_name("datatrans11")
-        datatrans11 .add_sources(dispatch) .add_destinations(script)
-        
-        datatrans12 = DataTrans(re.compile('#say ')) .set_name("datatrans12")
-        datatrans12 .add_sources(dispatch) .add_destinations(say)
-        
-        datatrans13 = DataTrans(re.compile('#forward ')) .set_name("datatrans13")
-        datatrans13 .add_sources(dispatch) .add_destinations(cmdforward1)
+        datatrans10 = DataTrans(re.compile('#wait ')) .set_name("datatrans10")
+        datatrans10 .add_sources(dispatch) .add_destinations(cmdwait1)
         
         cnexttrans2 = CNextTrans() .set_name("cnexttrans2")
-        cnexttrans2 .add_sources(cmdforward1) .add_destinations(dispatch)
+        cnexttrans2 .add_sources(cmdwait1) .add_destinations(dispatch)
         
-        datatrans14 = DataTrans(re.compile('#sideways ')) .set_name("datatrans14")
-        datatrans14 .add_sources(dispatch) .add_destinations(cmdsideways1)
+        datatrans11 = DataTrans(re.compile('#shutdown$')) .set_name("datatrans11")
+        datatrans11 .add_sources(dispatch) .add_destinations(cmdshutdown1)
         
         cnexttrans3 = CNextTrans() .set_name("cnexttrans3")
-        cnexttrans3 .add_sources(cmdsideways1) .add_destinations(dispatch)
+        cnexttrans3 .add_sources(cmdshutdown1) .add_destinations(dispatch)
         
-        datatrans15 = DataTrans(re.compile('#turn ')) .set_name("datatrans15")
-        datatrans15 .add_sources(dispatch) .add_destinations(cmdturn1)
+        datatrans12 = DataTrans(re.compile('#hang$')) .set_name("datatrans12")
+        datatrans12 .add_sources(dispatch) .add_destinations(cmdhang1)
+        
+        datatrans13 = DataTrans(re.compile('#script ')) .set_name("datatrans13")
+        datatrans13 .add_sources(dispatch) .add_destinations(script)
+        
+        datatrans14 = DataTrans(re.compile('#say ')) .set_name("datatrans14")
+        datatrans14 .add_sources(dispatch) .add_destinations(say)
+        
+        datatrans15 = DataTrans(re.compile('#forward ')) .set_name("datatrans15")
+        datatrans15 .add_sources(dispatch) .add_destinations(cmdforward1)
         
         cnexttrans4 = CNextTrans() .set_name("cnexttrans4")
-        cnexttrans4 .add_sources(cmdturn1) .add_destinations(dispatch)
+        cnexttrans4 .add_sources(cmdforward1) .add_destinations(dispatch)
         
-        datatrans16 = DataTrans(re.compile('#turntoward ')) .set_name("datatrans16")
-        datatrans16 .add_sources(dispatch) .add_destinations(turntoward)
-        
-        datatrans17 = DataTrans(re.compile('#search ')) .set_name("datatrans17")
-        datatrans17 .add_sources(dispatch) .add_destinations(search)
-        
-        datatrans18 = DataTrans(re.compile('#pilottoobject ')) .set_name("datatrans18")
-        datatrans18 .add_sources(dispatch) .add_destinations(pilottoobject)
-        
-        datatrans19 = DataTrans(re.compile('#doorpass ')) .set_name("datatrans19")
-        datatrans19 .add_sources(dispatch) .add_destinations(doorpass)
-        
-        datatrans20 = DataTrans(re.compile('#pickup ')) .set_name("datatrans20")
-        datatrans20 .add_sources(dispatch) .add_destinations(pickup)
-        
-        datatrans21 = DataTrans(re.compile('#drop$')) .set_name("datatrans21")
-        datatrans21 .add_sources(dispatch) .add_destinations(cmddrop1)
+        datatrans16 = DataTrans(re.compile('#sideways ')) .set_name("datatrans16")
+        datatrans16 .add_sources(dispatch) .add_destinations(cmdsideways1)
         
         cnexttrans5 = CNextTrans() .set_name("cnexttrans5")
-        cnexttrans5 .add_sources(cmddrop1) .add_destinations(dispatch)
+        cnexttrans5 .add_sources(cmdsideways1) .add_destinations(dispatch)
         
-        datatrans22 = DataTrans(re.compile('#kick$')) .set_name("datatrans22")
-        datatrans22 .add_sources(dispatch) .add_destinations(cmdkick1)
+        datatrans17 = DataTrans(re.compile('#turn ')) .set_name("datatrans17")
+        datatrans17 .add_sources(dispatch) .add_destinations(cmdturn1)
         
         cnexttrans6 = CNextTrans() .set_name("cnexttrans6")
-        cnexttrans6 .add_sources(cmdkick1) .add_destinations(dispatch)
+        cnexttrans6 .add_sources(cmdturn1) .add_destinations(dispatch)
         
-        datatrans23 = DataTrans(re.compile('#glow ')) .set_name("datatrans23")
-        datatrans23 .add_sources(dispatch) .add_destinations(cmdglow1)
+        datatrans18 = DataTrans(re.compile('#turntoward ')) .set_name("datatrans18")
+        datatrans18 .add_sources(dispatch) .add_destinations(turntoward)
+        
+        datatrans19 = DataTrans(re.compile('#search ')) .set_name("datatrans19")
+        datatrans19 .add_sources(dispatch) .add_destinations(search)
+        
+        datatrans20 = DataTrans(re.compile('#pilottoobject ')) .set_name("datatrans20")
+        datatrans20 .add_sources(dispatch) .add_destinations(pilottoobject)
+        
+        datatrans21 = DataTrans(re.compile('#doorpass ')) .set_name("datatrans21")
+        datatrans21 .add_sources(dispatch) .add_destinations(doorpass)
+        
+        datatrans22 = DataTrans(re.compile('#pickup ')) .set_name("datatrans22")
+        datatrans22 .add_sources(dispatch) .add_destinations(pickup)
+        
+        datatrans23 = DataTrans(re.compile('#drop$')) .set_name("datatrans23")
+        datatrans23 .add_sources(dispatch) .add_destinations(cmddrop1)
         
         cnexttrans7 = CNextTrans() .set_name("cnexttrans7")
-        cnexttrans7 .add_sources(cmdglow1) .add_destinations(dispatch)
+        cnexttrans7 .add_sources(cmddrop1) .add_destinations(dispatch)
         
-        datatrans24 = DataTrans(re.compile('#flash ')) .set_name("datatrans24")
-        datatrans24 .add_sources(dispatch) .add_destinations(cmdflash1)
+        datatrans24 = DataTrans(re.compile('#kick$')) .set_name("datatrans24")
+        datatrans24 .add_sources(dispatch) .add_destinations(cmdkick1)
         
         cnexttrans8 = CNextTrans() .set_name("cnexttrans8")
-        cnexttrans8 .add_sources(cmdflash1) .add_destinations(dispatch)
+        cnexttrans8 .add_sources(cmdkick1) .add_destinations(dispatch)
         
-        datatrans25 = DataTrans(re.compile('#emoji ')) .set_name("datatrans25")
-        datatrans25 .add_sources(dispatch) .add_destinations(cmdemoji1)
+        datatrans25 = DataTrans(re.compile('#glow ')) .set_name("datatrans25")
+        datatrans25 .add_sources(dispatch) .add_destinations(cmdglow1)
         
         cnexttrans9 = CNextTrans() .set_name("cnexttrans9")
-        cnexttrans9 .add_sources(cmdemoji1) .add_destinations(dispatch)
+        cnexttrans9 .add_sources(cmdglow1) .add_destinations(dispatch)
         
-        datatrans26 = DataTrans(re.compile('#act ')) .set_name("datatrans26")
-        datatrans26 .add_sources(dispatch) .add_destinations(cmdact1)
+        datatrans26 = DataTrans(re.compile('#flash ')) .set_name("datatrans26")
+        datatrans26 .add_sources(dispatch) .add_destinations(cmdflash1)
         
         cnexttrans10 = CNextTrans() .set_name("cnexttrans10")
-        cnexttrans10 .add_sources(cmdact1) .add_destinations(dispatch)
+        cnexttrans10 .add_sources(cmdflash1) .add_destinations(dispatch)
         
-        datatrans27 = DataTrans(re.compile('#playnotes ')) .set_name("datatrans27")
-        datatrans27 .add_sources(dispatch) .add_destinations(cmdplaynotes1)
+        datatrans27 = DataTrans(re.compile('#emoji ')) .set_name("datatrans27")
+        datatrans27 .add_sources(dispatch) .add_destinations(cmdemoji1)
         
         cnexttrans11 = CNextTrans() .set_name("cnexttrans11")
-        cnexttrans11 .add_sources(cmdplaynotes1) .add_destinations(dispatch)
+        cnexttrans11 .add_sources(cmdemoji1) .add_destinations(dispatch)
         
-        datatrans28 = DataTrans(re.compile('#camera$')) .set_name("datatrans28")
-        datatrans28 .add_sources(dispatch) .add_destinations(cmdsendcamera1)
+        datatrans28 = DataTrans(re.compile('#act ')) .set_name("datatrans28")
+        datatrans28 .add_sources(dispatch) .add_destinations(cmdact1)
+        
+        cnexttrans12 = CNextTrans() .set_name("cnexttrans12")
+        cnexttrans12 .add_sources(cmdact1) .add_destinations(dispatch)
+        
+        datatrans29 = DataTrans(re.compile('#playnotes ')) .set_name("datatrans29")
+        datatrans29 .add_sources(dispatch) .add_destinations(cmdplaynotes1)
+        
+        cnexttrans13 = CNextTrans() .set_name("cnexttrans13")
+        cnexttrans13 .add_sources(cmdplaynotes1) .add_destinations(dispatch)
+        
+        datatrans30 = DataTrans(re.compile('#camera$')) .set_name("datatrans30")
+        datatrans30 .add_sources(dispatch) .add_destinations(cmdsendcamera1)
         
         completiontrans18 = CompletionTrans() .set_name("completiontrans18")
         completiontrans18 .add_sources(cmdsendcamera1) .add_destinations(askgpt3)
@@ -1045,8 +1176,8 @@ class Celeste(StateMachineProgram):
         openaitrans3 = OpenAITrans() .set_name("openaitrans3")
         openaitrans3 .add_sources(askgpt3) .add_destinations(check)
         
-        datatrans29 = DataTrans() .set_name("datatrans29")
-        datatrans29 .add_sources(dispatch) .add_destinations(print2)
+        datatrans31 = DataTrans() .set_name("datatrans31")
+        datatrans31 .add_sources(dispatch) .add_destinations(print2)
         
         nexttrans2 = NextTrans() .set_name("nexttrans2")
         nexttrans2 .add_sources(print2) .add_destinations(dispatch)
@@ -1054,8 +1185,8 @@ class Celeste(StateMachineProgram):
         completiontrans19 = CompletionTrans() .set_name("completiontrans19")
         completiontrans19 .add_sources(dispatch) .add_destinations(loop)
         
-        cnexttrans12 = CNextTrans() .set_name("cnexttrans12")
-        cnexttrans12 .add_sources(say) .add_destinations(dispatch)
+        cnexttrans14 = CNextTrans() .set_name("cnexttrans14")
+        cnexttrans14 .add_sources(say) .add_destinations(dispatch)
         
         timertrans5 = TimerTrans(5) .set_name("timertrans5")
         timertrans5 .add_sources(say) .add_destinations(statenode2)
@@ -1066,13 +1197,13 @@ class Celeste(StateMachineProgram):
         completiontrans20 = CompletionTrans() .set_name("completiontrans20")
         completiontrans20 .add_sources(script) .add_destinations(say3)
         
-        cnexttrans13 = CNextTrans() .set_name("cnexttrans13")
-        cnexttrans13 .add_sources(say3) .add_destinations(dispatch)
+        cnexttrans15 = CNextTrans() .set_name("cnexttrans15")
+        cnexttrans15 .add_sources(say3) .add_destinations(dispatch)
         
-        failuretrans8 = FailureTrans() .set_name("failuretrans8")
-        failuretrans8 .add_sources(script) .add_destinations(cmdfailed1)
+        failuretrans9 = FailureTrans() .set_name("failuretrans9")
+        failuretrans9 .add_sources(script) .add_destinations(cmdfailed1)
         
-        openaitrans4 = OpenAITrans() .set_name("openaitrans4")
+        openaitrans4 = OpenAITrans("failure") .set_name("openaitrans4")
         openaitrans4 .add_sources(cmdfailed1) .add_destinations(check)
         
         timertrans6 = TimerTrans(5) .set_name("timertrans6")
@@ -1081,55 +1212,55 @@ class Celeste(StateMachineProgram):
         nexttrans4 = NextTrans() .set_name("nexttrans4")
         nexttrans4 .add_sources(statenode3) .add_destinations(dispatch)
         
-        cnexttrans14 = CNextTrans() .set_name("cnexttrans14")
-        cnexttrans14 .add_sources(turntoward) .add_destinations(dispatch)
+        cnexttrans16 = CNextTrans() .set_name("cnexttrans16")
+        cnexttrans16 .add_sources(turntoward) .add_destinations(dispatch)
         
-        failuretrans9 = FailureTrans() .set_name("failuretrans9")
-        failuretrans9 .add_sources(turntoward) .add_destinations(statenode4)
+        failuretrans10 = FailureTrans() .set_name("failuretrans10")
+        failuretrans10 .add_sources(turntoward) .add_destinations(statenode4)
         
         nexttrans5 = NextTrans() .set_name("nexttrans5")
         nexttrans5 .add_sources(statenode4) .add_destinations(dispatch)
         
-        cnexttrans15 = CNextTrans() .set_name("cnexttrans15")
-        cnexttrans15 .add_sources(pilottoobject) .add_destinations(dispatch)
+        cnexttrans17 = CNextTrans() .set_name("cnexttrans17")
+        cnexttrans17 .add_sources(pilottoobject) .add_destinations(dispatch)
         
         pilottrans1 = PilotTrans(GoalUnreachable) .set_name("pilottrans1")
         pilottrans1 .add_sources(pilottoobject) .add_destinations(cmdfailed2)
         
-        openaitrans5 = OpenAITrans() .set_name("openaitrans5")
+        openaitrans5 = OpenAITrans("failure") .set_name("openaitrans5")
         openaitrans5 .add_sources(cmdfailed2) .add_destinations(check)
         
-        failuretrans10 = FailureTrans() .set_name("failuretrans10")
-        failuretrans10 .add_sources(pilottoobject) .add_destinations(cmdfailed3)
+        failuretrans11 = FailureTrans() .set_name("failuretrans11")
+        failuretrans11 .add_sources(pilottoobject) .add_destinations(cmdfailed3)
         
         openaitrans6 = OpenAITrans() .set_name("openaitrans6")
         openaitrans6 .add_sources(cmdfailed3) .add_destinations(check)
         
-        cnexttrans16 = CNextTrans() .set_name("cnexttrans16")
-        cnexttrans16 .add_sources(doorpass) .add_destinations(dispatch)
-        
-        failuretrans11 = FailureTrans() .set_name("failuretrans11")
-        failuretrans11 .add_sources(doorpass) .add_destinations(cmdfailed4)
-        
-        openaitrans7 = OpenAITrans() .set_name("openaitrans7")
-        openaitrans7 .add_sources(cmdfailed4) .add_destinations(check)
-        
-        cnexttrans17 = CNextTrans() .set_name("cnexttrans17")
-        cnexttrans17 .add_sources(pickup) .add_destinations(dispatch)
+        cnexttrans18 = CNextTrans() .set_name("cnexttrans18")
+        cnexttrans18 .add_sources(doorpass) .add_destinations(dispatch)
         
         failuretrans12 = FailureTrans() .set_name("failuretrans12")
-        failuretrans12 .add_sources(pickup) .add_destinations(statenode5)
+        failuretrans12 .add_sources(doorpass) .add_destinations(cmdfailed4)
+        
+        openaitrans7 = OpenAITrans("failure") .set_name("openaitrans7")
+        openaitrans7 .add_sources(cmdfailed4) .add_destinations(check)
+        
+        cnexttrans19 = CNextTrans() .set_name("cnexttrans19")
+        cnexttrans19 .add_sources(pickup) .add_destinations(dispatch)
+        
+        failuretrans13 = FailureTrans() .set_name("failuretrans13")
+        failuretrans13 .add_sources(pickup) .add_destinations(statenode5)
         
         nexttrans6 = NextTrans() .set_name("nexttrans6")
         nexttrans6 .add_sources(statenode5) .add_destinations(dispatch)
         
-        cnexttrans18 = CNextTrans() .set_name("cnexttrans18")
-        cnexttrans18 .add_sources(search) .add_destinations(dispatch)
+        cnexttrans20 = CNextTrans() .set_name("cnexttrans20")
+        cnexttrans20 .add_sources(search) .add_destinations(dispatch)
         
-        failuretrans13 = FailureTrans() .set_name("failuretrans13")
-        failuretrans13 .add_sources(search) .add_destinations(cmdfailed5)
+        failuretrans14 = FailureTrans() .set_name("failuretrans14")
+        failuretrans14 .add_sources(search) .add_destinations(cmdfailed5)
         
-        openaitrans8 = OpenAITrans() .set_name("openaitrans8")
+        openaitrans8 = OpenAITrans("failure") .set_name("openaitrans8")
         openaitrans8 .add_sources(cmdfailed5) .add_destinations(check)
         
         return self

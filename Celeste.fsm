@@ -77,7 +77,17 @@ new_preamble = f"""
   The only emotions you can act out this way are these five: 'happy', 'sad', 'silly',
    'angry', or 'excited'.
 
-  VISUAL SEARCH SECTION.
+  # TASK CONTROL SECTION
+  If told to stop while performing a task, output the string "#abort" without the quotes.
+  If the user asks you to perform a task and then, while you are performing it, they change
+    their mind and want you to do something else, output "#abort" and then the steps for
+    the new task.
+  If you are asked to wait for an interval, or to do something for a certain amount of time
+    and then do something else, output "#wait N" to time the interval, where N is the number of
+    seconds. For example, "glow red for 5 seconds then glow green" would result in a #glow action
+    followed by "#wait 5" followed by the second #glow action.
+
+  # VISUAL SEARCH SECTION.
   To look around for an object that is not currently visible, output
    "#search X".  This turns in place, pausing to look, until X becomes visible,
    and gives up after one full rotation.  Use "#search" whenever you are asked
@@ -226,6 +236,7 @@ class Celeste(StateMachineProgram):
                          launch_worldmap_viewer=True,
                          launch_particle_viewer=True,
                          launch_path_viewer=True)
+        self.robot.world_map.prompt_hooks.append(self.get_task_list)
 
     def picked_up_character(self):
         self.robot.gpt_note_for_later("You have been picked up.")
@@ -240,6 +251,19 @@ class Celeste(StateMachineProgram):
         self.picked_up_handler = self.picked_up_character
         self.put_down_handler = self.put_down_character
         super().start()
+
+    def get_task_list(self):
+        disp = self.children['dispatch']
+        tasks = disp.tasks
+        index = disp.index
+        if tasks is not None and index is not None and len(tasks) > 0:
+            numbered_tasks = [f'Task-{i+1}: {tasks[i]}' for i in range(len(tasks))]
+            task_list = f'The task list is: {numbered_tasks}. The current task is Task-{index}.'
+        else:
+            task_list = 'There are no active tasks.'
+        print(f'{task_list=}')
+        return task_list
+        
 
     class LooseSpec(ObjectSpecNode):
         """Spec lookup for names coming from GPT, so they are untrusted:
@@ -265,21 +289,46 @@ class Celeste(StateMachineProgram):
 
     class CheckResponse(StateNode):
         def start(self, event):
+            dispatch_node = self.parent.children['dispatch']
             super().start(event)
+            print(f'CheckResponse: {event.response=} {event.annotation=}')
+            annotation = event.annotation
             response_string = event.response
             lines = list(filter(lambda x: len(x)>0, response_string.split('\n')))
+            # check for abort command
+            if lines and lines[0] == "#abort":
+                print(f'Aborting {lines=}')
+                add_to_transcript(f'Actions: {lines[0]}')
+                lines.pop(0)
+                for child in self.parent.children.values():
+                    if child is not self and child.running:
+                        child.stop()
+                self.robot.abort_all_actions()
+                dispatch_node.index = None
+                dispatch_node.tasks = []
+                if len(lines) == 0:
+                    self.post_failure()
+                    return
+            elif lines == ["#noaction"]:
+                print(f'Failing for {lines=}')
+                self.post_failure()
+                return
             # If the response contains any #command lines then convert
             # raw text lines to #say commands.
             if any((line.startswith('#') for line in lines)):
                 commands = [line if line.startswith('#') else ('#say ' + line) for line in lines]
-                non_speech_commands = [line  for line in lines if line.startswith('#')]
-                if commands != ["#noaction"]:
-                    print(commands)
-                    add_to_transcript(f'Actions: {non_speech_commands}')
-                self.post_data(commands)
-            # else response is a pure string so just speak it in one gulp
+                non_speech_commands = [line for line in lines if line.startswith('#')]
+                add_to_transcript(f'Actions: {non_speech_commands}')
+                if dispatch_node.add_tasks(commands):
+                    self.post_failure()  # added to active task list so nothing to do here
+                else:
+                    self.post_data(commands)  # start a fresh task list
             else:
-                self.post_data(response_string)
+                # else response is a pure string so just speak it in one gulp
+                if annotation == "failure":
+                    self.post_data(SpeakFailure.FailureText(response_string))
+                else:
+                    self.post_data(response_string)
 
     class CmdShutdown(StateNode):
         $setup{
@@ -321,6 +370,20 @@ class Celeste(StateMachineProgram):
                 self.post_failure()
                 return
             self.robot.openai_client.note_for_later(contents)
+            self.post_completion()
+
+
+    class CmdWait(StateNode):
+        def start(self,event):
+            super().start(event)
+            print(event.data)
+            try:
+                delay = float((event.data.split(' '))[1])
+            except:
+                delay = 0
+            self.set_polling_interval(delay)
+
+        def poll(self):
             self.post_completion()
 
 
@@ -489,7 +552,7 @@ class Celeste(StateMachineProgram):
                 self.object_spec = obj   # None makes TurnToward post failure
                 super().start(event)
 
-        $setup{
+        $setup{ # CmdSearch
             # a target right at our feet is below the camera: back up first
             nearcheck: self.NearCheck()
             nearcheck =S=> backup
@@ -651,7 +714,53 @@ class Celeste(StateMachineProgram):
         self.text = event.data
         super().start(event)
         
-    $setup{
+
+    class SpeakFailure(Say):
+        class FailureText():
+            def __init__(self, text="No abort text"):
+                self.text = text
+        def start(self,event):
+            if isinstance(event, DataEvent) and isinstance(event.data, FailureText):
+                self.text = event.data.text
+            else:
+                raise ValueError("Must be invoked with a DataEvent(FailureText(...))")
+            super().start(event)
+
+        
+    class IterateDispatch(StateNode):
+        """Iterates over the task lists; completes when done."""
+        def __init__(self):
+            super().__init__()
+            self.tasks = []
+            self.index = None
+
+        def start(self,event=None):
+            super().start(event)
+            print(f'IterateDispatch {event=} {self.tasks=}')
+            if isinstance(event, DataEvent):
+                self.tasks = event.data
+                self.iterator = self.tasks.__iter__()
+                self.index = 0
+            elif not isinstance(event, Iterate.NextEvent):
+                raise ValueError(f'{self} not entered via Next or CNext transition: {event}')
+            try:
+                value = next(self.iterator)
+                self.index += 1
+            except StopIteration:
+                self.index = None
+                self.post_completion()
+                return
+            self.post_data(value)
+
+        def add_tasks(self, new_tasks):
+            "Returns true if there was already an active task list"
+            if self.index is not None:
+                self.tasks += new_tasks
+                return True
+            else:
+                return False
+
+    $setup{ # Celeste
         Print(f"{CHARACTER_NAME} version {CHARACTER_VERSION}") =N=>
           TagDetection(True) =T(2)=>
             Say("Talk to me") =C=> loop
@@ -663,15 +772,18 @@ class Celeste(StateMachineProgram):
         loop =T(2)=> AskGPT("#autonomous") =OpenAITrans()=> check
 
         check: self.CheckResponse()
-        check =D(list)=> dispatch
+        check =D(list)=> {dispatch, loop}
         check =D(str)=> self.SpeakResponse() =C=> loop
+        check =D(self.SpeakFailure.FailureText)=> self.SpeakFailure() =CNext=> dispatch
+        check =F=> loop  # tasks added to active task list in dispatch
 
         reset_fsm: Say(["I'm awake", "state machine reset", "I'm back on the job",
                         "I'm ready for you", "You have my attention",
                         "I'm listening", "Let's go", "I'm back"]) =C=> loop
 
-        dispatch: Iterate()
+        dispatch: self.IterateDispatch()
         dispatch =D(re.compile('#noaction$'))=> StateNode() =Next=> dispatch
+        dispatch =D(re.compile('#wait '))=> self.CmdWait() =CNext=> dispatch
         dispatch =D(re.compile('#shutdown$')) => self.CmdShutdown() =CNext=> dispatch # still need the transition so stop() will be called
         dispatch =D(re.compile('#hang$'))=> self.CmdHang()
         dispatch =D(re.compile('#script '))=> script
@@ -701,7 +813,7 @@ class Celeste(StateMachineProgram):
 
         script: self.CmdScript()
         script =C=> Say("Script loaded") =CNext=> dispatch
-        script =F=> self.CmdFailed("I am unable to load that file") =OpenAITrans()=> check
+        script =F=> self.CmdFailed("I am unable to load that file") =OpenAITrans("failure")=> check
         script =T(5)=> StateNode() =Next=> dispatch  # safety
 
         turntoward: self.CmdTurnToward()
@@ -711,13 +823,14 @@ class Celeste(StateMachineProgram):
         pilottoobject: self.CmdPilotToObject()
         pilottoobject =CNext=> dispatch
         pilottoobject =PILOT(GoalUnreachable)=>
-            self.CmdFailed("The object %s is not reachable due to obstructions", lambda : pilottoobject.object_spec) =OpenAITrans()=> check
+            self.CmdFailed("The object %s is not reachable due to obstructions",
+                           lambda : pilottoobject.object_spec) =OpenAITrans("failure")=> check
         pilottoobject =F=>
             self.CmdFailed("The name '%s' is not a valid object name.", lambda : pilottoobject.object_spec) =OpenAITrans()=> check
 
         doorpass: self.CmdDoorPass()
         doorpass =CNext=> dispatch
-        doorpass =F=> self.CmdFailed("Doorpass failed for '%s'", lambda : doorpass.door_spec) =OpenAITrans()=> check
+        doorpass =F=> self.CmdFailed("Doorpass failed for '%s'", lambda : doorpass.door_spec) =OpenAITrans("failure")=> check
 
         pickup: self.CmdPickup()
         pickup =CNext=> dispatch
@@ -725,6 +838,6 @@ class Celeste(StateMachineProgram):
 
         search: self.CmdSearch()
         search =CNext=> dispatch
-        search =F=> self.CmdFailed(self.SEARCH_FAIL_MSG, lambda : search.object_spec) =OpenAITrans()=> check
+        search =F=> self.CmdFailed(self.SEARCH_FAIL_MSG, lambda : search.object_spec) =OpenAITrans("failure")=> check
 
     }

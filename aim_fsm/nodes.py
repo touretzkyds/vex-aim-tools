@@ -51,6 +51,7 @@ class Iterate(StateNode):
     def __init__(self,iterable=None):
         super().__init__()
         self.iterable = iterable
+        self.index = 0
 
     class NextEvent(Event): pass
 
@@ -59,6 +60,7 @@ class Iterate(StateNode):
         super().start(event)
         if isinstance(event, DataEvent):
             self.iterable = event.data
+            self.index = 0
         if isinstance(self.iterable, int):
             self.iterable = range(self.iterable)
         if self.iterable is None:
@@ -67,7 +69,9 @@ class Iterate(StateNode):
             self.iterator = self.iterable.__iter__()
         try:
             value = next(self.iterator)
+            self.index += 1
         except StopIteration:
+            self.index = None
             self.post_completion()
             return
         self.post_data(value)
