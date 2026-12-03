@@ -117,8 +117,8 @@ class SaveImage(StateNode):
             print('Wrote',fname)
 
 
-class AskGPT(StateNode):
-    "Send a query to GPT"
+class AskLLM(StateNode):
+    "Send a query to GPT and wait for a reply"
 
     def __init__(self, query_text=None):
         super().__init__()
@@ -144,7 +144,7 @@ class SendGPTCamera(StateNode):
         self.post_completion()
 
 
-class AskGPTCamera(StateNode):
+class AskLLMCamera(StateNode):
     "Send a query to GPT"
 
     def __init__(self, query_text=None):
@@ -451,13 +451,12 @@ class Say(ActionNode):
             utterance = random.choice(utterance)
         if not isinstance(utterance, str):
             utterance = repr(utterance)
-        self.utterance = utterance
         super().start(event)
         print(f"Speaking: '{utterance}'")
         if utterance.strip() == '':
             self.post_completion()
             return
-        self.robot.actuators['sound'].say_text(self, self.utterance)
+        self.robot.actuators['sound'].say_text(self, utterance)
 
 
 class PlaySound(ActionNode):

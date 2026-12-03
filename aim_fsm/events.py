@@ -61,8 +61,8 @@ class SpeechEvent(Event):
         self.words = words
         self.result = result
 
-class OpenAIEvent(Event):
-    """Results of an OpenAI request."""
+class LLMEvent(Event):
+    """Results of an LLM request."""
     def __init__(self, response):
         super().__init__()
         self.response = response

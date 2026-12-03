@@ -220,7 +220,7 @@ class HearTrans(PatternMatchTrans):
         self.robot.speech_listener.pop_utterance_queue()
 
 
-class OpenAITrans(Transition):
+class LLMTrans(Transition):
     def __init__(self, annotation=None):
         super().__init__()
         self.annotation = annotation
@@ -228,7 +228,7 @@ class OpenAITrans(Transition):
     def start(self):
         if self.running: return
         super().start()
-        self.robot.erouter.add_listener(self, OpenAIEvent, None)
+        self.robot.erouter.add_listener(self, LLMEvent, None)
 
     def handle_event(self,event):
         event.annotation = self.annotation

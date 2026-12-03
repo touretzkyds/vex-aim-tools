@@ -5,7 +5,7 @@ import base64
 import openai
 
 
-from .events import OpenAIEvent
+from .events import LLMEvent
 
 default_preamble = """
   You are an intelligent mobile robot named Celeste.
@@ -200,7 +200,7 @@ class OpenAIClient():
                 
                 # Post a canned, safe response and stop.
                 safe_answer = "I'm sorry, I can't talk about that topic."
-                event = OpenAIEvent(safe_answer)
+                event = LLMEvent(safe_answer)
                 self.robot.erouter.post(event)
                 return
 
@@ -220,7 +220,7 @@ class OpenAIClient():
             print(f"*** OpenAI completion call failed: {e}")
             # Post a generic error and stop.
             safe_answer = "I'm sorry, I had trouble generating a response."
-            event = OpenAIEvent(safe_answer)
+            event = LLMEvent(safe_answer)
             self.robot.erouter.post(event)
             return
 
@@ -235,7 +235,7 @@ class OpenAIClient():
             # Do NOT append the flagged answer to history.
             # Post a canned, safe response and stop.
             safe_answer = "I'm sorry, I can't generate a response about that."
-            event = OpenAIEvent(safe_answer)
+            event = LLMEvent(safe_answer)
             self.robot.erouter.post(event)
             return
 
@@ -245,7 +245,7 @@ class OpenAIClient():
         
         # remove LaTeX brackets from response
         cleaned_answer = re.sub(r'\\[\[\]\(\)]', '', answer)
-        event = OpenAIEvent(cleaned_answer)
+        event = LLMEvent(cleaned_answer)
         self.robot.erouter.post(event)
 
     # One-shot version doesn't use preamble or maintain message history
@@ -275,5 +275,5 @@ class OpenAIClient():
         )
         answer = response.output_text
         cleaned_answer = re.sub(r'\\[\[\]\(\)]', '', answer)
-        event = OpenAIEvent(cleaned_answer)
+        event = LLMEvent(cleaned_answer)
         self.robot.erouter.post(event)

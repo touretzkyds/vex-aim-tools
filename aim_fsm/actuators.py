@@ -406,11 +406,11 @@ class SoundActuator(Actuator):
     def launch_text_to_mp3(self, text):
         self._speech_task = self.robot.loop.create_task(self.text_to_mp3(text))
 
-    async def _synthesize_async(self, text, speech_file_path):
+    async def _synthesize_async(self, chunk, speech_file_path):
         """Run blocking TTS in a thread so playback can overlap with prefetch."""
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(
-            None, self.synthesize_to_file, text, speech_file_path
+            None, self.synthesize_to_file, chunk, speech_file_path
         )
 
     def _speech_aborted(self):
