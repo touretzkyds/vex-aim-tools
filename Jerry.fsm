@@ -335,7 +335,7 @@ class Jerry(StateMachineProgram):
             self.object_spec = ''.join(spec[1:])
             super().start(None)
 
-    class CmdFailed(AskGPT):
+    class CmdFailed(AskLLM):
         def __init__(self, query_template, filler_fn=lambda : ()):
             super().__init__()
             self.query_template = query_template
@@ -637,8 +637,8 @@ class Jerry(StateMachineProgram):
         putdown: Say(["I'm good", "Okay then", "I'm back", "Now then"]) =C=> loop
 
         loop: StateNode()
-        loop =Hear()=> AskGPT() =OpenAITrans()=> check
-        loop =T(2)=> AskGPT("#autonomous") =OpenAITrans()=> check
+        loop =Hear()=> AskLLM() =LLMTrans()=> check
+        loop =T(2)=> AskLLM("#autonomous") =LLMTrans()=> check
 
         check: self.CheckResponse()
         check =D(list)=> dispatch
@@ -669,7 +669,7 @@ class Jerry(StateMachineProgram):
         dispatch =D(re.compile('#act '))=> self.CmdAct() =CNext=> dispatch
         dispatch =D(re.compile('#playnotes '))=> self.CmdPlayNotes() =CNext=> dispatch
         dispatch =D(re.compile('#camera$'))=> self.CmdSendCamera() =C=>
-            AskGPT("Please respond to the query using the camera image.") =OpenAITrans()=> check
+            AskLLM("Please respond to the query using the camera image.") =LLMTrans()=> check
         dispatch =D()=> Print(prefix='Unrecognized #-command: ') =Next=> dispatch
         dispatch =C=> loop
 
@@ -678,7 +678,7 @@ class Jerry(StateMachineProgram):
 
         script: self.CmdScript()
         script =C=> Say("Script loaded") =CNext=> dispatch
-        script =F=> self.CmdFailed("I am unable to load that file") =OpenAITrans()=> check
+        script =F=> self.CmdFailed("I am unable to load that file") =LLMTrans()=> check
         script =T(5)=> StateNode() =Next=> dispatch  # safety
 
         turntoward: self.CmdTurnToward()
@@ -688,13 +688,13 @@ class Jerry(StateMachineProgram):
         pilottoobject: self.CmdPilotToObject()
         pilottoobject =CNext=> dispatch
         pilottoobject =PILOT(GoalUnreachable)=>
-            self.CmdFailed("The object %s is not reachable due to obstructions", lambda : pilottoobject.object_spec) =OpenAITrans()=> check
+            self.CmdFailed("The object %s is not reachable due to obstructions", lambda : pilottoobject.object_spec) =LLMTrans()=> check
         pilottoobject =F=>
-            self.CmdFailed("The name '%s' is not a valid object name.", lambda : pilottoobject.object_spec) =OpenAITrans()=> check
+            self.CmdFailed("The name '%s' is not a valid object name.", lambda : pilottoobject.object_spec) =LLMTrans()=> check
 
         doorpass: self.CmdDoorPass()
         doorpass =CNext=> dispatch
-        doorpass =F=> self.CmdFailed("Doorpass failed for '%s'", lambda : doorpass.door_spec) =OpenAITrans()=> check
+        doorpass =F=> self.CmdFailed("Doorpass failed for '%s'", lambda : doorpass.door_spec) =LLMTrans()=> check
 
         pickup: self.CmdPickup()
         pickup =CNext=> dispatch
@@ -702,6 +702,6 @@ class Jerry(StateMachineProgram):
 
         search: self.CmdSearch()
         search =CNext=> dispatch
-        search =F=> self.CmdFailed(self.SEARCH_FAIL_MSG, lambda : search.object_spec) =OpenAITrans()=> check
+        search =F=> self.CmdFailed(self.SEARCH_FAIL_MSG, lambda : search.object_spec) =LLMTrans()=> check
 
     }
