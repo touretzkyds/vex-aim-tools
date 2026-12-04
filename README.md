@@ -1,26 +1,31 @@
 # vex-aim-tools
 Programming framework for the VEX AIM robot.
 
-## OpenRouter conversations and PDF search
+## Choose a conversation provider
 
-Install the updated platform requirements and set `OPENROUTER_API_KEY` in your
-environment, then launch Celeste. Conversation and PDF search use OpenRouter
-when that key is set; no direct OpenAI key is needed for those features.
-Celeste starts with the same default GPT model through OpenRouter. Set
-`CELESTE_OPENROUTER_MODEL` to override it (for example, `openai/gpt-6.1-sol`).
-To use the original direct OpenAI path and hosted PDF search, unset both
-OpenRouter settings. The configured voice and optional OpenAI moderation
-and speech settings are unchanged.
+Install the updated platform requirements and launch Celeste. In the speech
+listener, go to **Settings → Conversation provider**:
 
-Upload a text PDF through the speech listener. Celeste embeds its text through
-OpenRouter and keeps the searchable index in memory for the running robot
-process. Answers use the selected model and can cite the PDF filename and page.
-In the speech listener, open Settings and choose a suggested model or type an
-OpenRouter model ID with autocomplete, then click Apply. The same PDF index
-serves the selected model. The selection lasts until the robot process restarts.
+- **OpenRouter (default):** Set `OPENROUTER_API_KEY`. Pick an OpenRouter model in
+  Settings, or set `CELESTE_OPENROUTER_MODEL` to change the startup model.
+  Camera questions require a vision-capable model. The session meter reports
+  OpenRouter generation and embedding charges when provided; it is not a limit.
+- **OpenAI (direct):** Set `OPENAI_API_KEY`. Uses the devel branch's direct
+  OpenAI model and hosted PDF search. Set both keys if you want to switch between
+  modes without restarting Celeste.
 
-The speech listener shows reported OpenRouter session spend. It includes
-generation and document embeddings and resets when the robot process restarts.
+The selection is shared across the running robot's listener tabs. Restarting
+Celeste resets the provider to OpenRouter. Switching providers clears the
+model's conversation history and document context; re-upload any documents you
+still need. An already submitted request may finish on its original provider,
+but its late reply is ignored.
+
+OpenRouter mode makes no direct OpenAI API calls. It replaces OpenAI's hosted
+PDF search with a local text index built from OpenRouter embeddings. Scanned
+PDFs need OCR first. The default Google voice and the robot action loop are
+unchanged. An explicitly selected OpenAI voice falls back to gTTS in
+OpenRouter mode. If OpenAI moderation is required by the program, select
+OpenAI: Celeste will not silently skip that moderation check.
 
 ## Authors
 

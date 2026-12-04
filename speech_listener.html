@@ -367,8 +367,18 @@
           </svg>
         </button>
       </div>
+      <fieldset>
+        <legend>Conversation provider</legend>
+        <label for="llmProvider">Provider</label>
+        <select id="llmProvider" disabled>
+          <option value="openrouter" selected>OpenRouter (default)</option>
+          <option value="openai">OpenAI (direct)</option>
+        </select>
+        <div class="setting-note">Switching starts a fresh conversation. Re-upload any documents you still need.</div>
+        <div id="llmProviderStatus" class="setting-note" aria-live="polite"></div>
+      </fieldset>
       <fieldset id="llmSettings" hidden>
-        <legend>Conversation model</legend>
+        <legend>OpenRouter model</legend>
         <label for="suggestedModel">Suggested models</label>
         <select id="suggestedModel">
           <option value="">Choose a model</option>
@@ -489,19 +499,17 @@
       async function fetchJSON(url, options) {
           const response = await fetch(url, options);
           const data = await response.json();
-          if (!response.ok && data.enabled !== false) {
+          if (!response.ok) {
               throw new Error(data.error || 'Request failed.');
           }
           return data;
       }
 
       async function refreshSessionSpend() {
-          let enabled = true;
           try {
               const spend = await fetchJSON('/api/session-spend', {cache: 'no-store'});
-              enabled = spend.enabled;
-              sessionSpend.hidden = !enabled;
-              if (enabled) {
+              sessionSpend.hidden = !spend.enabled;
+              if (spend.enabled) {
                   const label = spend.incomplete ? 'Reported OpenRouter session spend' : 'OpenRouter session spend';
                   const value = `${label}: $${spend.usd.toFixed(5)}`;
                   if (sessionSpend.textContent !== value) sessionSpend.textContent = value;
@@ -509,7 +517,7 @@
           } catch (error) {
               if (!sessionSpend.hidden) sessionSpend.textContent = 'Session spend temporarily unavailable.';
           }
-          if (enabled) setTimeout(refreshSessionSpend, 2000);
+          setTimeout(refreshSessionSpend, 2000);
       }
       refreshSessionSpend();
       const uploadButton = document.getElementById('uploadButton');
@@ -1212,6 +1220,8 @@
           sendConfirmationBell(settings.confirmationBell);
       });
 
+      const llmProvider = document.getElementById('llmProvider');
+      const llmProviderStatus = document.getElementById('llmProviderStatus');
       const llmSettings = document.getElementById('llmSettings');
       const suggestedModel = document.getElementById('suggestedModel');
       const customModel = document.getElementById('customModel');
@@ -1225,19 +1235,41 @@
           llmModelStatus.textContent = `Active model: ${model}`;
       }
 
-      async function loadLLMSettings() {
+      async function loadLLMSettings(options) {
+          llmProvider.disabled = true;
+          applyModel.disabled = true;
           try {
-              const data = await fetchJSON('/api/llm-model');
-              llmSettings.hidden = !data.enabled;
-              if (!data.enabled) return;
-              showActiveModel(data.model);
-              if (llmModels.options.length) return;
+              const data = await fetchJSON('/api/llm-provider', options);
+              llmProvider.value = data.provider;
+              llmProviderStatus.textContent = data.configurationError ||
+                  (data.provider === 'openai' ? `Active model: ${data.model}` : '');
+              llmSettings.hidden = data.provider !== 'openrouter' || Boolean(data.configurationError);
+              if (llmSettings.hidden) sessionSpend.hidden = true;
+              if (!llmSettings.hidden) showActiveModel(data.model);
+          } catch (error) {
+              if (options) await loadLLMSettings();
+              llmProviderStatus.textContent = error.message;
+              return;
+          } finally {
+              llmProvider.disabled = false;
+              applyModel.disabled = false;
+          }
+          if (llmSettings.hidden || llmModels.options.length) return;
+          try {
               const {models} = await fetchJSON('/api/llm-models');
               llmModels.replaceChildren(...models.map(model => new Option(model.name, model.id)));
           } catch (error) {
-              llmModelStatus.textContent = error.message;
+              if (!llmSettings.hidden) llmModelStatus.textContent = error.message;
           }
       }
+
+      llmProvider.addEventListener('change', () => {
+          loadLLMSettings({
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({provider: llmProvider.value})
+          });
+      });
 
       suggestedModel.addEventListener('change', () => {
           if (suggestedModel.value) customModel.value = suggestedModel.value;

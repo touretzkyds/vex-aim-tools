@@ -8,6 +8,7 @@ from threading import Lock
 import cv2
 import openai
 
+from .document_upload import DocumentError
 from .events import LLMEvent
 
 default_preamble = """
@@ -28,39 +29,76 @@ class OpenAIClient():
     MAX_SEARCH_RESULTS = 5
     def __init__(self, robot, model=DEFAULT_MODEL, use_moderation=False):
         self.robot = robot
-        self.model = model
+        self.openai_model = model
         self.use_moderation = use_moderation
         env_key = os.getenv("CELESTE_KEY") or os.getenv("OPENAI_API_KEY")
         if env_key:
             openai.api_key = env_key
         if openai.api_key:  # may have been set by parent program if not by env_key
-            self.client = openai.OpenAI(api_key = openai.api_key)
+            self._direct = openai.OpenAI(api_key=openai.api_key, base_url="https://api.openai.com/v1")
         else:
-            self.client = None
+            self._direct = None
         self.openrouter = None
         self.pdf_index = None
         self._session_spend = 0.0
         self._spend_incomplete = False
         self._spend_lock = Lock()
-        router_model = os.getenv('CELESTE_OPENROUTER_MODEL')
+        self.provider = 'openrouter'
+        self.provider_generation = 0
+        self._pdf_upload = Lock()
+        self.router_model = os.getenv('CELESTE_OPENROUTER_MODEL') or model
+        if '/' not in self.router_model:
+            self.router_model = 'openai/' + self.router_model
         router_key = os.getenv('OPENROUTER_API_KEY')
-        if router_model and not router_key:
-            raise ValueError('Set OPENROUTER_API_KEY to use CELESTE_OPENROUTER_MODEL.')
         if router_key:
-            from .pdf_index import PDFIndex
-
-            self.model = router_model or model
-            if '/' not in self.model:
-                self.model = 'openai/' + self.model
             self.openrouter = openai.OpenAI(api_key=router_key,
                                            base_url='https://openrouter.ai/api/v1', timeout=30)
-            self.pdf_index = PDFIndex(self.openrouter, self._record_openrouter_cost)
-        elif self.client is None:
-            print("*** No CELESTE_KEY or OPENAI_API_KEY provided.  GPT will not be available.")
+            self._reset_pdf_index()
         self._store_id = None
         self.vector_store_id = None
         self.documents = []
         self.set_preamble(default_preamble)
+
+    @property
+    def client(self):
+        # Also used by the optional OpenAI voice. Never expose it in OpenRouter mode.
+        return self._direct if self.provider == 'openai' else None
+
+    def configuration_error(self, provider):
+        if provider == 'openai' and self._direct is None:
+            return 'Set OPENAI_API_KEY and restart Celeste to use OpenAI.'
+        if provider == 'openrouter':
+            if self.openrouter is None:
+                return 'Set OPENROUTER_API_KEY and restart Celeste to use OpenRouter.'
+            if self.use_moderation:
+                return 'OpenAI moderation is required by this session. Select OpenAI to continue.'
+        return None
+
+    def _reset_pdf_index(self):
+        if self.openrouter is not None:
+            from .pdf_index import PDFIndex
+            self.pdf_index = PDFIndex(self.openrouter, self._record_openrouter_cost)
+
+    def set_provider(self, provider):
+        """Runs on the robot loop so no turn can start halfway through a switch."""
+        if provider not in ('openrouter', 'openai'):
+            raise ValueError('Choose OpenRouter or OpenAI.')
+        if error := self.configuration_error(provider):
+            raise ValueError(error)
+        if provider == self.provider:
+            return
+        if not self._pdf_upload.acquire(blocking=False):
+            raise ValueError('Wait for the PDF upload to finish before switching.')
+        try:
+            preamble = self.messages[0]['content']
+            self._reset_pdf_index()
+            self.provider_generation += 1
+            self._store_id = self.vector_store_id = None
+            self.documents.clear()
+            self.set_preamble(preamble)
+            self.provider = provider
+        finally:
+            self._pdf_upload.release()
 
     def set_preamble(self, preamble):
         self._active_turn = None
@@ -75,8 +113,9 @@ class OpenAIClient():
         world_map = {'role': 'system', 'content': self.robot.world_map.get_prompt()}
         self.robot.loop.call_soon_threadsafe(self.launch_openai_query, query_text, world_map)
 
-    def note_for_later(self, text):
-        self.messages.append({'role': 'system', 'content': text})
+    def note_for_later(self, text, generation=None):
+        if generation is None or generation == self.provider_generation:
+            self.messages.append({'role': 'system', 'content': text})
 
     def _record_openrouter_cost(self, response):
         usage = getattr(response, 'usage', None)
@@ -102,15 +141,21 @@ class OpenAIClient():
             self._store_id = store.id
         return self._store_id
 
-    def attach_pdf(self, filename, data):
+    def attach_pdf(self, filename, data, generation=None):
         """Index a PDF for retrieval instead of attaching it to every turn.
         Called from the Flask upload thread; blocks it until indexing finishes."""
-        if self.pdf_index is not None:
+        with self._pdf_upload:
+            if generation is not None and generation != self.provider_generation:
+                raise DocumentError('Provider changed during upload. Upload the PDF again.')
+            return self._attach_pdf(filename, data)
+
+    def _attach_pdf(self, filename, data):
+        if error := self.configuration_error(self.provider):
+            raise RuntimeError(error)
+        if self.provider == 'openrouter':
             self.pdf_index.add_pdf(filename, data)
-            self.robot.loop.call_soon_threadsafe(self._pin_document_note, filename)
+            self.robot.loop.call_soon_threadsafe(self._pin_document_note, filename, self.provider_generation)
             return
-        if self.client is None:
-            raise RuntimeError("OpenAI is not configured")
         store_id = self._ensure_vector_store()
         vs_file = self.client.vector_stores.files.upload_and_poll(
             vector_store_id=store_id,
@@ -120,7 +165,7 @@ class OpenAIClient():
             raise RuntimeError('OpenAI could not index this PDF (%s)'
                                % (vs_file.last_error or vs_file.status,))
         self.vector_store_id = store_id
-        self.robot.loop.call_soon_threadsafe(self._pin_document_note, filename)
+        self.robot.loop.call_soon_threadsafe(self._pin_document_note, filename, self.provider_generation)
         return store_id
 
     def _pin_note_text(self, filename):
@@ -129,13 +174,13 @@ class OpenAIClient():
         reason to think there is anything to search and answers from its own
         knowledge instead."""
         note = 'A document named "%s" has been loaded.' % filename
-        if self.pdf_index is None:
+        if self.provider == 'openai':
             note += ' Use the file_search tool to look up anything the user asks about its contents.'
         self.messages.insert(self.pinned_count, {'role': 'system', 'content': note})
         self.pinned_count += 1
 
-    def _pin_document_note(self, filename):
-        if filename not in self.documents:
+    def _pin_document_note(self, filename, generation):
+        if generation == self.provider_generation and filename not in self.documents:
             self.documents.append(filename)
             self._pin_note_text(filename)
 
@@ -190,7 +235,7 @@ class OpenAIClient():
         if not text:
             return False  # Do not flag empty strings
         try:
-            response = self.client.moderations.create(
+            response = await asyncio.to_thread(self.client.moderations.create,
                 model="omni-moderation-latest",
                 input=text
             )
@@ -201,22 +246,25 @@ class OpenAIClient():
             return True  # Fail-safe: assume text is flagged if API fails
 
     async def _response_text(self, messages, tools=None):
-        if self.openrouter is not None:
-            model = self.model if '/' in self.model else 'openai/' + self.model
+        if self.provider == 'openrouter':
             response = await asyncio.to_thread(self.openrouter.responses.create,
-                                               model=model, input=messages, store=False,
+                                               model=self.router_model, input=messages, store=False,
                                                max_output_tokens=1024)
             self._record_openrouter_cost(response)
         else:
             options = {} if tools is None else {'tools': tools}
-            response = self.client.responses.create(model=self.model, input=messages, **options)
+            response = await asyncio.to_thread(self.client.responses.create,
+                                               model=self.openai_model, input=messages, **options)
         answer = response.output_text
         if not answer or not answer.strip():
             raise ValueError('The model returned no reply text.')
         return answer
 
     async def openai_query(self, turn, world_map=None):
-        if self._active_turn is not turn or (self.client is None and self.openrouter is None):
+        if self._active_turn is not turn:
+            return
+        if error := self.configuration_error(self.provider):
+            self.robot.erouter.post(LLMEvent(error))
             return
 
         # Moderate the text part of the user turn, including camera queries.
@@ -224,7 +272,7 @@ class OpenAIClient():
         user_query_text = content if isinstance(content, str) else next(
             (part.get('text', '') for part in content if part.get('type') == 'input_text'), '')
 
-        if user_query_text and self.use_moderation:
+        if user_query_text and self.provider == 'openai' and self.use_moderation:
             print('moderate input')
             user_flagged = await self._moderate_text(user_query_text)
             if self._active_turn is not turn:
@@ -248,7 +296,7 @@ class OpenAIClient():
         try:
             messages = list(self.messages)
             question = user_query_text.strip()
-            if self.pdf_index and self.documents and question and question != '#autonomous':
+            if self.provider == 'openrouter' and self.documents and question and question != '#autonomous':
                 passages = await asyncio.to_thread(self.pdf_index.search, question,
                                                    self.MAX_SEARCH_RESULTS)
                 if self._active_turn is not turn:
@@ -266,7 +314,7 @@ class OpenAIClient():
         except Exception as e:
             if self._active_turn is not turn:
                 return
-            if self.openrouter is None:
+            if self.provider == 'openai':
                 print(f"*** OpenAI completion call failed: {e}")
             else:
                 print(f"*** OpenRouter request failed: {type(e).__name__}")
@@ -280,7 +328,8 @@ class OpenAIClient():
             return
 
         # --- 4. Moderate Assistant Output ---
-        assistant_flagged = self.use_moderation and await self._moderate_text(answer)
+        assistant_flagged = (self.provider == 'openai' and self.use_moderation
+                             and await self._moderate_text(answer))
         if self._active_turn is not turn:
             return
         if assistant_flagged:
@@ -310,8 +359,10 @@ class OpenAIClient():
         self.robot.loop.create_task(self.openai_oneshot_query(query_text, image))
 
     async def openai_oneshot_query(self, query_text, image=None):
-        if self.client is None and self.openrouter is None:
+        if error := self.configuration_error(self.provider):
+            self.robot.erouter.post(LLMEvent(error))
             return
+        generation = self.provider_generation
         try:
             content = [{'type': 'input_text', 'text': query_text}]
             if image is not None:
@@ -320,6 +371,8 @@ class OpenAIClient():
         except Exception as exc:
             print('*** One-shot model request failed: %s' % type(exc).__name__)
             answer = "I'm sorry, I had trouble generating a response."
+        if generation != self.provider_generation:
+            return
         cleaned_answer = re.sub(r'\\[\[\]\(\)]', '', answer)
         event = LLMEvent(cleaned_answer)
         self.robot.erouter.post(event)

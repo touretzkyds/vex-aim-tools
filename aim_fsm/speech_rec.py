@@ -1,3 +1,6 @@
+import asyncio
+from concurrent.futures import TimeoutError
+
 from flask import Flask, request, jsonify, send_from_directory, Response
 from flask_cors import CORS
 import webbrowser
@@ -150,24 +153,51 @@ def handle_confirmation_bell():
     return jsonify({'enabled': speech_listener.confirmation_bell})
 
 
+@app.route('/api/llm-provider', methods=['GET', 'POST'])
+def handle_llm_provider():
+    robot = globals().get('robot')
+    client = getattr(robot, 'openai_client', None)
+    if client is None:
+        return jsonify({'error': 'Celeste is not running.'}), 503
+    if request.method == 'POST':
+        data = request.get_json(silent=True)
+        provider = data.get('provider') if isinstance(data, dict) else None
+
+        async def switch():
+            client.set_provider(provider)
+
+        pending = asyncio.run_coroutine_threadsafe(switch(), robot.loop)
+        try:
+            pending.result(timeout=3)
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+        except TimeoutError:
+            pending.cancel()
+            return jsonify({'error': 'Celeste did not respond. Reopen Settings to check the active provider.'}), 503
+    provider = client.provider
+    model = client.router_model if provider == 'openrouter' else client.openai_model
+    return jsonify({'provider': provider, 'model': model,
+                    'configurationError': client.configuration_error(provider)})
+
+
 @app.route('/api/llm-model', methods=['GET', 'POST'])
 def handle_llm_model():
     client = getattr(globals().get('robot'), 'openai_client', None)
-    if client is None or client.openrouter is None:
+    if client is None or client.provider != 'openrouter' or client.openrouter is None:
         return jsonify({'enabled': False}), 503
     if request.method == 'POST':
         data = request.get_json(silent=True)
         model = data.get('model', '') if isinstance(data, dict) else ''
         if not isinstance(model, str) or not re.fullmatch(r'[\w~.-]+/[\w.:-]+', model):
             return jsonify({'error': 'Enter an OpenRouter model ID such as openai/gpt-6.1-sol.'}), 400
-        client.model = model
-    return jsonify({'enabled': True, 'model': client.model})
+        client.router_model = model
+    return jsonify({'enabled': True, 'model': client.router_model})
 
 
 @app.route('/api/session-spend')
 def handle_session_spend():
     client = getattr(globals().get('robot'), 'openai_client', None)
-    if client is None or client.openrouter is None:
+    if client is None or client.provider != 'openrouter' or client.openrouter is None:
         return jsonify({'enabled': False})
     return jsonify({'enabled': True, **client.get_session_spend()})
 
@@ -175,7 +205,7 @@ def handle_session_spend():
 @app.route('/api/llm-models')
 def handle_llm_models():
     client = getattr(globals().get('robot'), 'openai_client', None)
-    if client is None or client.openrouter is None:
+    if client is None or client.provider != 'openrouter' or client.openrouter is None:
         return jsonify({'models': []}), 503
     try:
         models = []
@@ -206,8 +236,10 @@ def handle_upload_script():
     file = request.files.get('file')
     if file is None or file.filename == '':
         return jsonify({'status': 'error', 'error': 'no file'}), 400
-    if getattr(robot, 'openai_client', None) is None:
+    client = getattr(robot, 'openai_client', None)
+    if client is None:
         return jsonify({'status': 'error', 'error': 'no model client is configured'}), 503
+    generation = client.provider_generation
 
     data = file.read()  # size already capped by MAX_CONTENT_LENGTH
     try:
@@ -216,10 +248,12 @@ def handle_upload_script():
         return jsonify({'status': 'error', 'error': str(exc)}), 400
 
     if document.kind == 'pdf':
+        if error := client.configuration_error(client.provider):
+            return jsonify({'status': 'error', 'error': error}), 503
         # attach_pdf blocks (possibly for minutes) and doesn't touch
         # event-loop state, so it runs here on the Flask thread.
         try:
-            robot.openai_client.attach_pdf(document.saved_name, document.data)
+            client.attach_pdf(document.saved_name, document.data, generation)
         except DocumentError as exc:
             return jsonify({'status': 'error', 'error': str(exc)}), 400
         except Exception as exc:
@@ -238,7 +272,7 @@ def handle_upload_script():
     dest.write_text(document.text, encoding='utf-8')
     context = 'Contents of uploaded document "%s":\n\n%s' % (document.saved_name,
                                                                 document.text)
-    robot.loop.call_soon_threadsafe(robot.openai_client.note_for_later, context)
+    robot.loop.call_soon_threadsafe(client.note_for_later, context, generation)
     text_bytes = len(document.text.encode('utf-8'))
     print("Loaded text '%s' (%d bytes) into character's context" %
           (document.saved_name, text_bytes))

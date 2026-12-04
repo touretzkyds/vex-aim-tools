@@ -699,9 +699,10 @@ class SoundActuator(Actuator):
                     out.write(chunk)
 
     def synthesize_openai(self, text, speech_file_path, voice, params):
-        client = getattr(getattr(self.robot, 'openai_client', None), 'client', None)
+        llm = getattr(self.robot, 'openai_client', None)
+        client = getattr(llm, 'client', None)
         if client is None:
-            raise RuntimeError('OpenAI client unavailable (no OPENAI_API_KEY?)')
+            raise RuntimeError('OpenAI voice requires direct OpenAI mode and OPENAI_API_KEY')
         model = params.get('model', 'gpt-4o-mini-tts')
         voice_name = voice or params.get('voice', 'alloy')
         with client.audio.speech.with_streaming_response.create(
