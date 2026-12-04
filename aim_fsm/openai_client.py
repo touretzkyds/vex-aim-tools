@@ -43,13 +43,15 @@ class OpenAIClient():
         self._spend_incomplete = False
         self._spend_lock = Lock()
         router_model = os.getenv('CELESTE_OPENROUTER_MODEL')
-        if router_model:
-            router_key = os.getenv('OPENROUTER_API_KEY')
-            if not router_key:
-                raise ValueError('Set OPENROUTER_API_KEY to use CELESTE_OPENROUTER_MODEL.')
+        router_key = os.getenv('OPENROUTER_API_KEY')
+        if router_model and not router_key:
+            raise ValueError('Set OPENROUTER_API_KEY to use CELESTE_OPENROUTER_MODEL.')
+        if router_key:
             from .pdf_index import PDFIndex
 
-            self.model = router_model
+            self.model = router_model or model
+            if '/' not in self.model:
+                self.model = 'openai/' + self.model
             self.openrouter = openai.OpenAI(api_key=router_key,
                                            base_url='https://openrouter.ai/api/v1', timeout=30)
             self.pdf_index = PDFIndex(self.openrouter, self._record_openrouter_cost)
