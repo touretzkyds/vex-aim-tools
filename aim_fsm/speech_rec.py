@@ -125,7 +125,8 @@ def reset_fsm():
     # Runs on the robot's event loop.
     global running_fsm
     for child in running_fsm.children.values():
-        child.stop()
+        if  child.running:
+            child.stop()
     if 'reset_fsm' in running_fsm.children:
         running_fsm.children['reset_fsm'].start()
     elif running_fsm.start_node:

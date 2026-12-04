@@ -439,12 +439,14 @@ class SoundActuator(Actuator):
         warned = False
         elapsed = 0.0
         # observe THIS generation become active after play_local_file.
+        print(f'wait_for_chunk_playback {play_gen=} {self._chunk_seen_active_gen=}')
         while not self._speech_aborted():
             if self._chunk_seen_active_gen == play_gen:
                 break
             # Ultra-short clip: finish already signaled for this gen.
             if (self.play_finished.is_set() and
                     self._chunk_seen_active_gen == play_gen):
+                print('ultra-short-clip: returning True')
                 return True
             await asyncio.sleep(0.01)
             elapsed += 0.01
@@ -460,9 +462,11 @@ class SoundActuator(Actuator):
                 self.playing = True
                 break
         else:
+            print('while ends due to speech aborted: returning False')
             return False
 
         if self._speech_aborted():
+            print('1st speech_aborted() is True')
             return False
 
         # Wait for active-to-inactive for this generation.
@@ -476,11 +480,13 @@ class SoundActuator(Actuator):
                     (time.monotonic() - self._play_armed_at) >= self._min_play_s):
                 return True
             await asyncio.sleep(0.01)
+        print('2nd speech_aborted() is true')
         return False
 
     async def text_to_mp3(self, text):
         """Split long text, TTS with two buffers, complete only when all are done."""
         chunks = chunk_speech_text(text)
+        print(f'{len(chunks)=}')
         if not chunks:
             if not self._speech_aborted():
                 self.complete()
@@ -508,6 +514,7 @@ class SoundActuator(Actuator):
 
             i = 0
             while i < len(chunks):
+                print(f'{i=}  {len(chunks)=}')
                 if self._speech_aborted():
                     return
 
@@ -530,6 +537,7 @@ class SoundActuator(Actuator):
                             await prefetch_task
                         except asyncio.CancelledError:
                             pass
+                    print('speech aborted 1: returning nothing')
                     return
 
                 try:
@@ -568,10 +576,12 @@ class SoundActuator(Actuator):
                     chunks = chunks[:i] + parts + chunks[i + 1:]
                     await self._synthesize_async(chunks[i], buf)
                     if self._speech_aborted():
+                        print('speech aborted 2: returning nothing')
                         return
                     continue
 
                 finished_ok = await self._wait_for_chunk_playback(play_gen)
+                print(f'chunk playback: {finished_ok=}')
                 self._active_play_gen = 0
                 if self._speech_aborted() or not finished_ok:
                     if prefetch_task is not None:
@@ -580,6 +590,7 @@ class SoundActuator(Actuator):
                             await prefetch_task
                         except asyncio.CancelledError:
                             pass
+                    print('speech aborted 3: returning nothing')
                     return
 
                 if prefetch_task is not None:
@@ -610,6 +621,8 @@ class SoundActuator(Actuator):
                     await prefetch_task
                 except (asyncio.CancelledError, Exception):
                     pass
+            print('fell through bottom')
+
 
     def get_tts_config(self):
         """Return the provider settings (api, voice, params) configured on this SoundActuator."""
