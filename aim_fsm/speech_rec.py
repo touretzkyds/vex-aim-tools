@@ -4,6 +4,7 @@ import webbrowser
 import threading
 import queue
 import os
+import re
 import sys
 import pathlib
 import logging
@@ -149,6 +150,45 @@ def handle_confirmation_bell():
     return jsonify({'enabled': speech_listener.confirmation_bell})
 
 
+@app.route('/api/llm-model', methods=['GET', 'POST'])
+def handle_llm_model():
+    client = getattr(globals().get('robot'), 'openai_client', None)
+    if client is None or client.openrouter is None:
+        return jsonify({'enabled': False}), 503
+    if request.method == 'POST':
+        data = request.get_json(silent=True)
+        model = data.get('model', '') if isinstance(data, dict) else ''
+        if not isinstance(model, str) or not re.fullmatch(r'[\w~.-]+/[\w.:-]+', model):
+            return jsonify({'error': 'Enter an OpenRouter model ID such as openai/gpt-6.1-sol.'}), 400
+        client.model = model
+    return jsonify({'enabled': True, 'model': client.model})
+
+
+@app.route('/api/session-spend')
+def handle_session_spend():
+    client = getattr(globals().get('robot'), 'openai_client', None)
+    if client is None or client.openrouter is None:
+        return jsonify({'enabled': False})
+    return jsonify({'enabled': True, **client.get_session_spend()})
+
+
+@app.route('/api/llm-models')
+def handle_llm_models():
+    client = getattr(globals().get('robot'), 'openai_client', None)
+    if client is None or client.openrouter is None:
+        return jsonify({'models': []}), 503
+    try:
+        models = []
+        for model in client.openrouter.models.list():
+            fields = model.model_extra or {}
+            if 'text' in fields.get('architecture', {}).get('output_modalities', []):
+                models.append({'id': model.id, 'name': fields.get('name', model.id)})
+        return jsonify({'models': sorted(models, key=lambda model: model['id'])})
+    except Exception as exc:
+        print('*** OpenRouter catalog failed: %s' % type(exc).__name__)
+        return jsonify({'error': 'Could not load the OpenRouter catalog.'}), 502
+
+
 DOCUMENT_MAX_BYTES = 200 * 1024 * 1024
 app.config['MAX_CONTENT_LENGTH'] = DOCUMENT_MAX_BYTES
 DOCUMENT_TEXT_MAX_BYTES = 200 * 1024  # text documents are re-sent to the LLM every turn
@@ -167,7 +207,7 @@ def handle_upload_script():
     if file is None or file.filename == '':
         return jsonify({'status': 'error', 'error': 'no file'}), 400
     if getattr(robot, 'openai_client', None) is None:
-        return jsonify({'status': 'error', 'error': 'no OpenAI client is configured'}), 503
+        return jsonify({'status': 'error', 'error': 'no model client is configured'}), 503
 
     data = file.read()  # size already capped by MAX_CONTENT_LENGTH
     try:
@@ -180,10 +220,12 @@ def handle_upload_script():
         # event-loop state, so it runs here on the Flask thread.
         try:
             robot.openai_client.attach_pdf(document.saved_name, document.data)
+        except DocumentError as exc:
+            return jsonify({'status': 'error', 'error': str(exc)}), 400
         except Exception as exc:
-            print("*** OpenAI PDF indexing failed: %s" % exc)
+            print("*** PDF indexing failed: %s" % type(exc).__name__)
             return jsonify({'status': 'error',
-                            'error': 'OpenAI could not accept this PDF: %s' % exc}), 502
+                            'error': 'Could not index this PDF.'}), 502
         print("Indexed PDF '%s' (%d bytes) for retrieval" %
               (document.saved_name, len(document.data)))
         return jsonify({'status': 'ok',

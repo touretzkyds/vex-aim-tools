@@ -1,6 +1,23 @@
 # vex-aim-tools
 Programming framework for the VEX AIM robot.
 
+## OpenRouter PDF search
+
+Install the updated platform requirements and set `OPENROUTER_API_KEY` in your
+environment. Set `CELESTE_OPENROUTER_MODEL` to an OpenRouter model ID such as
+`openai/gpt-6.1-sol`, then launch Celeste as usual. Leave the model setting unset
+to use the direct OpenAI client and its hosted PDF search.
+
+Upload a text PDF through the speech listener. Celeste embeds its text through
+OpenRouter and keeps the searchable index in memory for the running robot
+process. Answers use the selected model and can cite the PDF filename and page.
+In the speech listener, open Settings and choose a suggested model or type an
+OpenRouter model ID with autocomplete, then click Apply. The same PDF index
+serves the selected model. The selection lasts until the robot process restarts.
+
+The speech listener shows reported OpenRouter session spend. It includes
+generation and document embeddings and resets when the robot process restarts.
+
 ## Authors
 
 David Touretzky, Carnegie Mellon University
