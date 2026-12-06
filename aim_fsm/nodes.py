@@ -6,6 +6,9 @@ import numpy as np
 from math import pi, sqrt, atan2, inf, nan
 import re
 
+import os
+from playsound3 import playsound
+
 import cv2
 
 from multiprocessing import Process, Queue
@@ -477,6 +480,19 @@ class PlaySoundFile(ActionNode):
     def start(self,event=None):
         super().start(event)
         self.robot.actuators['sound'].play_sound_file(self, self.filepath)
+
+
+class PlayMediaFile(StateNode):
+    def __init__(self, filename):
+        this_dir = os.path.dirname(os.path.abspath(__file__))
+        media_path = os.path.abspath(os.path.join(this_dir, '..', 'media', 'reset_fsm.mp3'))
+        self.media_path = media_path
+        super().__init__()
+    
+    def start(self, event=None):
+        super().start(event)
+        playsound(self.media_path, block=False)
+        self.post_completion()
 
 
 class PlayNotes(ActionNode):
