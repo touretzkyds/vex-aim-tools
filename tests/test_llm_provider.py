@@ -129,6 +129,32 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('fixture.pdf', str(args))
         self.assertEqual(args['model'], 'anthropic/example')
 
+    async def test_model_change_applies_to_next_reply_and_refresh(self):
+        await self.init_robot()
+        await self.upload()
+        await self.reply('What is the fixture answer?')
+        response = await self.request('/api/llm-model', method='post',
+                                      json={'model': 'meta-llama/example'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual((await self.request('/api/llm-provider')).json['model'],
+                         'meta-llama/example')
+        self.assertEqual(await self.reply('What is the fixture answer?'), 'Router reply')
+        args = self.router.responses.create.call_args.kwargs
+        self.assertEqual(args['model'], 'meta-llama/example')
+        self.assertIn('cobalt', str(args['input']))
+
+    async def test_direct_model_picker_keeps_provider_choices_separate(self):
+        await self.init_robot()
+        router_model = self.client.router_model
+        self.assertEqual((await self.choose('openai')).status_code, 200)
+        result = await self.request('/api/llm-model', method='post',
+                                    json={'model': 'gpt-test', 'provider': 'openai'})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(await self.reply('Hello'), 'Direct reply')
+        self.assertEqual(self.direct.responses.create.call_args.kwargs['model'], 'gpt-test')
+        self.assertEqual((await self.choose('openrouter')).json['model'], router_model)
+        self.assertEqual((await self.choose('openai')).json['model'], 'gpt-test')
+
     async def test_key_and_moderation_errors_do_not_fall_back(self):
         os.environ.pop('OPENROUTER_API_KEY')
         await self.init_robot()
@@ -153,6 +179,29 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('moderation', await self.reply('Hello'))
         self.assertEqual(self.router.responses.create.call_count, 2)
         self.assertEqual(self.direct.mock_calls, [])
+
+    async def test_spend_breakdown_counts_replayed_images_without_double_counting(self):
+        await self.init_robot()
+        self.router.responses.create.return_value = NS(
+            output_text='Router reply', usage=NS(cost=.02, input_tokens=100, output_tokens=2))
+        self.client.robot.camera_image = np.zeros((8, 8, 3), dtype=np.uint8)
+        self.client.camera_query('What do you see?')
+        self.assertEqual(await asyncio.wait_for(self.replies.get(), 2), 'Router reply')
+        self.assertEqual(await self.reply('#autonomous'), 'Router reply')
+        self.client._record_openrouter_cost(NS(usage=NS(cost=.01, prompt_tokens=10)))
+        self.router.responses.create.return_value = NS(output_text='Router reply', usage=None)
+        self.assertEqual(await self.reply('Hi'), 'Router reply')
+        result = (await self.request('/api/session-spend')).json
+        rows = result['breakdown']
+        self.assertTrue(result['incomplete'])
+        self.assertAlmostEqual(result['usd'], .05)
+        self.assertEqual(rows['interactive']['requests'], 2)
+        self.assertEqual(rows['idle']['requests'], 1)
+        self.assertEqual(rows['embeddings']['input_tokens'], 10)
+        self.assertEqual(rows['image_requests']['images'], 3)
+        self.assertEqual(rows['image_requests']['input_tokens'], 200)
+        self.assertEqual(rows['image_requests']['output_tokens'], 4)
+        self.assertAlmostEqual(rows['image_requests']['usd'], .04)
 
     async def test_switch_discards_in_flight_replies(self):
         await self.init_robot()

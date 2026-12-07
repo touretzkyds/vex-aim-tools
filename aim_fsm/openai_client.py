@@ -42,6 +42,10 @@ class OpenAIClient():
         self.pdf_index = None
         self._session_spend = 0.0
         self._spend_incomplete = False
+        self._spend_breakdown = {
+            name: dict(usd=0.0, requests=0, input_tokens=0, output_tokens=0, images=0)
+            for name in ('interactive', 'idle', 'embeddings', 'image_requests')
+        }
         self._spend_lock = Lock()
         self.provider = 'openrouter'
         self.provider_generation = 0
@@ -117,18 +121,30 @@ class OpenAIClient():
         if generation is None or generation == self.provider_generation:
             self.messages.append({'role': 'system', 'content': text})
 
-    def _record_openrouter_cost(self, response):
+    def _record_openrouter_cost(self, response, category="embeddings", images=0):
         usage = getattr(response, 'usage', None)
         cost = getattr(usage, 'cost', None)
+        input_tokens = getattr(usage, 'input_tokens', None) or getattr(usage, 'prompt_tokens', 0) or 0
+        output_tokens = getattr(usage, 'output_tokens', 0) or 0
         with self._spend_lock:
             if cost is None:
                 self._spend_incomplete = True
             else:
                 self._session_spend += float(cost)
+            rows = [self._spend_breakdown[category]]
+            if images:
+                rows.append(self._spend_breakdown['image_requests'])
+            for row in rows:
+                row['usd'] += float(cost or 0)
+                row['requests'] += 1
+                row['input_tokens'] += input_tokens
+                row['output_tokens'] += output_tokens
+                row['images'] += images
 
     def get_session_spend(self):
         with self._spend_lock:
-            return {'usd': self._session_spend, 'incomplete': self._spend_incomplete}
+            return {'usd': self._session_spend, 'incomplete': self._spend_incomplete,
+                    'breakdown': {name: row.copy() for name, row in self._spend_breakdown.items()}}
 
     def _ensure_vector_store(self):
         "Create this session's store on first use; one store holds every document."
@@ -245,12 +261,15 @@ class OpenAIClient():
             print(f"*** Moderation API call failed: {e}. Failing safe.")
             return True  # Fail-safe: assume text is flagged if API fails
 
-    async def _response_text(self, messages, tools=None):
+    async def _response_text(self, messages, tools=None, *, idle=False):
         if self.provider == 'openrouter':
             response = await asyncio.to_thread(self.openrouter.responses.create,
                                                model=self.router_model, input=messages, store=False,
                                                max_output_tokens=1024)
-            self._record_openrouter_cost(response)
+            images = sum(part.get('type') == 'input_image'
+                         for message in messages if isinstance(message.get('content'), list)
+                         for part in message['content'])
+            self._record_openrouter_cost(response, 'idle' if idle else 'interactive', images)
         else:
             options = {} if tools is None else {'tools': tools}
             response = await asyncio.to_thread(self.client.responses.create,
@@ -310,15 +329,11 @@ class OpenAIClient():
                     content = [{'type': 'input_text', 'text': content}]
                 evidence = {'type': 'input_text', 'text': 'PDF excerpts:\n' + json.dumps(passages)}
                 messages[turn_index + 1] = {'role': 'user', 'content': [evidence, *content]}
-            answer = await self._response_text(messages, tools=self._tools())
+            answer = await self._response_text(messages, tools=self._tools(), idle=(question == "#autonomous"))
         except Exception as e:
             if self._active_turn is not turn:
                 return
-            if self.provider == 'openai':
-                print(f"*** OpenAI completion call failed: {e}")
-            else:
-                print(f"*** OpenRouter request failed: {type(e).__name__}")
-            # Post a generic error and stop.
+            print(f"*** {self.provider} request failed: {type(e).__name__}")
             safe_answer = "I'm sorry, I had trouble generating a response."
             event = LLMEvent(safe_answer)
             self.robot.erouter.post(event)

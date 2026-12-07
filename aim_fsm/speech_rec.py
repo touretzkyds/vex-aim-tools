@@ -183,15 +183,22 @@ def handle_llm_provider():
 @app.route('/api/llm-model', methods=['GET', 'POST'])
 def handle_llm_model():
     client = getattr(globals().get('robot'), 'openai_client', None)
-    if client is None or client.provider != 'openrouter' or client.openrouter is None:
+    if client is None:
         return jsonify({'enabled': False}), 503
+    provider = client.provider
+    if error := client.configuration_error(provider):
+        return jsonify({'error': error}), 503
+    model_attr = 'router_model' if provider == 'openrouter' else 'openai_model'
     if request.method == 'POST':
         data = request.get_json(silent=True)
         model = data.get('model', '') if isinstance(data, dict) else ''
-        if not isinstance(model, str) or not re.fullmatch(r'[\w~.-]+/[\w.:-]+', model):
-            return jsonify({'error': 'Enter an OpenRouter model ID such as openai/gpt-6.1-sol.'}), 400
-        client.router_model = model
-    return jsonify({'enabled': True, 'model': client.router_model})
+        pattern = r'[\w~.-]+/[\w.:-]+' if provider == 'openrouter' else r'[\w.:-]+'
+        if not isinstance(model, str) or not re.fullmatch(pattern, model, re.ASCII):
+            return jsonify({'error': 'Enter a model ID for the active provider.'}), 400
+        if data.get('provider', provider) != provider:
+            return jsonify({'error': 'The provider changed. Reopen Settings to refresh.'}), 409
+        setattr(client, model_attr, model)
+    return jsonify({'enabled': True, 'provider': provider, 'model': getattr(client, model_attr)})
 
 
 @app.route('/api/session-spend')
