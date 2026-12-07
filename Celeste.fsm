@@ -27,7 +27,7 @@ new_preamble = f"""
 
   # BODY CONTROL SECTION.
   Here is how to control your body:
-  When asked to hang, output the string "#hang" without quotes"
+  When asked to 'hang', output the string "#hang" without quotes"
   To move forward by N millimeters, output the string "#forward N" without quotes.
   To move backward, output the string "#forward N" with a negative value, without quotes.
   To move to the left by N milllimeters, output the string "#sideways N" without quotes,
@@ -349,6 +349,7 @@ class Celeste(StateMachineProgram):
 
     class CmdHang(Say):
         def start(self,event):
+            print(event.data)
             self.text = "I am hung. Press 'Reset FSM' to recover."
             super().start(event)
 
@@ -794,7 +795,7 @@ class Celeste(StateMachineProgram):
         dispatch =C=> loop
 
         say: self.CmdSay() =CNext=> dispatch
-        say =T(5)=> StateNode() =Next=> dispatch  # safety
+        say =T(60)=> PlayMediaFile("reset_fsm.mp3") =Next=> dispatch  # safety
 
         script: self.CmdScript()
         script =C=> Say("Script loaded") =CNext=> dispatch
