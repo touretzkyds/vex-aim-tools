@@ -146,6 +146,40 @@
           margin-bottom: 12px;
       }
 
+      .text-row > #textInput { min-width: 0; }
+
+      .model-picker {
+          position: relative;
+          flex: 0 0 auto;
+      }
+
+      .model-picker summary {
+          max-width: min(10rem, 26vw);
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          cursor: pointer;
+          border: 1px solid #aaa;
+          border-radius: 6px;
+          padding: 4px 6px;
+      }
+
+      .model-popover {
+          position: absolute;
+          z-index: 2;
+          top: 100%;
+          right: 0;
+          width: min(20rem, calc(100vw - 2rem));
+          min-width: 0;
+          box-sizing: border-box;
+          margin: 4px 0 0;
+          background: white;
+      }
+
+      .model-popover label { display: block; }
+      .model-popover input, .model-popover select { max-width: 100%; }
+      .model-popover .setting-note { overflow-wrap: anywhere; }
+
       .send-button {
           height: 50px;
           border-radius: 12px;
@@ -368,6 +402,16 @@
         </button>
       </div>
       <fieldset>
+        <legend>Conversation provider</legend>
+        <label for="llmProvider">Provider</label>
+        <select id="llmProvider" disabled>
+          <option value="openrouter" selected>OpenRouter (default)</option>
+          <option value="openai">OpenAI (direct)</option>
+        </select>
+        <div class="setting-note">Switching starts a fresh conversation. Re-upload any documents you still need.</div>
+        <div id="llmProviderStatus" class="setting-note" aria-live="polite"></div>
+      </fieldset>
+      <fieldset>
         <legend>Speech recognition</legend>
         <label><input type="radio" name="recognition" value="auto"> Automatic: on this computer when possible, otherwise in the cloud</label>
         <label><input type="radio" name="recognition" value="local"> On-device only: never use the cloud</label>
@@ -446,6 +490,23 @@
     <div class="text-row">
       <textarea id="textInput" placeholder="Or type here and press Enter to send..." rows="3"></textarea>
       <button id="sendButton" class="round-button send-button" style="display: none">Send</button>
+      <details id="llmSettings" class="model-picker" hidden>
+        <summary id="modelSummary">Model</summary>
+        <fieldset class="model-popover">
+          <legend id="modelLegend">Conversation model</legend>
+          <label for="suggestedModel">Suggested models</label>
+          <select id="suggestedModel">
+            <option value="">Choose a model</option>
+            <option value="meta-llama/llama-4-maverick">Llama 4 Maverick</option>
+            <option value="anthropic/claude-sonnet-5.5">Claude Sonnet 5.5</option>
+            <option value="openai/gpt-6.1-sol">GPT-6.1 Sol</option>
+          </select>
+          <label for="customModel">Exact model ID (or enter your own)</label>
+          <input id="customModel" type="text" size="34" autocomplete="off" spellcheck="false">
+          <button id="applyModel" type="button">Apply</button>
+          <div id="llmModelStatus" class="setting-note" aria-live="polite"></div>
+        </fieldset>
+      </details>
     </div>
     <div class="transcript-header">
       <div class="transcript-label">Transcript:</div>
@@ -457,6 +518,10 @@
       </button>
     </div>
     <div id="consoleLog"><div id="consoleLogPlaceholder">The conversation transcript will appear here.</div></div>
+    <details id="sessionSpend" class="setting-note" hidden>
+      <summary id="spendSummary">Reported OpenRouter session spend</summary>
+      <div id="spendDetails" style="white-space: pre-line"></div>
+    </details>
     <div id="result"></div>
 
     <script>
@@ -469,6 +534,46 @@
       const consoleLog = document.getElementById('consoleLog');
       const copyTranscriptButton = document.getElementById('copyTranscriptButton');
       const resultDiv = document.getElementById('result');
+      const sessionSpend = document.getElementById('sessionSpend');
+      const spendSummary = document.getElementById('spendSummary');
+      const spendDetails = document.getElementById('spendDetails');
+      async function fetchJSON(url, options) {
+          const response = await fetch(url, options);
+          const data = await response.json();
+          if (!response.ok) {
+              throw new Error(data.error || 'Request failed.');
+          }
+          return data;
+      }
+
+      async function refreshSessionSpend() {
+          try {
+              const spend = await fetchJSON('/api/session-spend', {cache: 'no-store'});
+              sessionSpend.hidden = !spend.enabled;
+              if (spend.enabled) {
+                  const amount = usd => `$${usd.toFixed(5)}`;
+                  const value = `Reported OpenRouter session spend: ${amount(spend.usd)}`;
+                  if (spendSummary.textContent !== value) spendSummary.textContent = value;
+                  const rows = [['Interactive', 'interactive'], ['Idle', 'idle'],
+                                ['Document indexing', 'embeddings'],
+                                ['With images (subset, not image-only cost)', 'image_requests']];
+                  const lines = rows.flatMap(([label, key]) => {
+                      const row = spend.breakdown?.[key];
+                      if (!row) return [];
+                      const frames = key === 'image_requests' ? `, ${row.images} frame sends` : '';
+                      return `${label}: ${amount(row.usd)} · ${row.requests} requests${frames} · ${row.input_tokens.toLocaleString()} in / ${row.output_tokens.toLocaleString()} out`;
+                  });
+                  if (spend.incomplete) lines.push('Some responses did not report a cost.');
+                  if (!spend.breakdown) lines.push('Breakdown available after restarting Celeste.');
+                  const details = lines.join('\n');
+                  if (spendDetails.textContent !== details) spendDetails.textContent = details;
+              }
+          } catch (error) {
+              if (!sessionSpend.hidden) spendSummary.textContent = 'Session spend temporarily unavailable.';
+          }
+          setTimeout(refreshSessionSpend, 2000);
+      }
+      refreshSessionSpend();
       const uploadButton = document.getElementById('uploadButton');
       const fileInput = document.getElementById('fileInput');
       const settingsButton = document.getElementById('settingsButton');
@@ -1169,9 +1274,96 @@
           sendConfirmationBell(settings.confirmationBell);
       });
 
+      const llmProvider = document.getElementById('llmProvider');
+      const llmProviderStatus = document.getElementById('llmProviderStatus');
+      const llmSettings = document.getElementById('llmSettings');
+      const modelSummary = document.getElementById('modelSummary');
+      const suggestedModel = document.getElementById('suggestedModel');
+      const customModel = document.getElementById('customModel');
+      const applyModel = document.getElementById('applyModel');
+      const llmModelStatus = document.getElementById('llmModelStatus');
+
+      const routerSuggestions = Array.from(suggestedModel.options).slice(1);
+      const directSuggestions = ['gpt-5.5', 'gpt-6.1-sol', 'gpt-5.4-mini']
+          .map(model => new Option(model, model));
+      const modelLegend = document.getElementById('modelLegend');
+      let pickerProvider;
+
+      function showActiveModel(model) {
+          modelSummary.textContent = model.split('/').pop();
+          modelSummary.title = model;
+          customModel.value = model;
+          suggestedModel.value = model;
+          llmModelStatus.textContent = `Active model: ${model}`;
+      }
+
+      async function loadLLMSettings(options) {
+          llmProvider.disabled = true;
+          applyModel.disabled = true;
+          try {
+              const data = await fetchJSON('/api/llm-provider', options);
+              llmProvider.value = data.provider;
+              llmProviderStatus.textContent = data.configurationError ||
+                  (data.provider === 'openai' ? `Active model: ${data.model}` : '');
+              const pickerAvailable = !data.configurationError;
+              const provider = pickerAvailable ? data.provider : null;
+              if (provider !== pickerProvider) {
+                  pickerProvider = provider;
+                  suggestedModel.replaceChildren(new Option('Choose a model', ''),
+                      ...(provider === 'openai' ? directSuggestions : routerSuggestions));
+                  llmSettings.open = false;
+              }
+              llmSettings.hidden = !pickerAvailable;
+              if (provider !== 'openrouter') sessionSpend.hidden = true;
+              if (pickerAvailable) {
+                  modelLegend.textContent = provider === 'openai' ? 'OpenAI model' : 'OpenRouter model';
+                  showActiveModel(data.model);
+              }
+          } catch (error) {
+              if (options) await loadLLMSettings();
+              llmProviderStatus.textContent = error.message;
+              return;
+          } finally {
+              llmProvider.disabled = false;
+              applyModel.disabled = false;
+          }
+      }
+
+      llmProvider.addEventListener('change', () => {
+          loadLLMSettings({
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({provider: llmProvider.value})
+          });
+      });
+
+      suggestedModel.addEventListener('change', () => {
+          if (suggestedModel.value) customModel.value = suggestedModel.value;
+      });
+      applyModel.addEventListener('click', async () => {
+          applyModel.disabled = true;
+          const provider = pickerProvider;
+          try {
+              const data = await fetchJSON('/api/llm-model', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({provider, model: customModel.value.trim()})
+              });
+              if (!data.enabled) throw new Error('Model selection is unavailable.');
+              if (data.provider === pickerProvider) showActiveModel(data.model);
+          } catch (error) {
+              llmModelStatus.textContent = error.message;
+          } finally {
+              applyModel.disabled = false;
+          }
+      });
+
+      loadLLMSettings();
+
       settingsButton.addEventListener('click', () => {
           refreshModelStatus();
           showUninstallCommands();
+          loadLLMSettings();
           settingsDialog.showModal();
       });
 
