@@ -461,6 +461,10 @@ class Say(ActionNode):
             return
         self.robot.actuators['sound'].say_text(self, utterance)
 
+    def speech_failed(self, details):
+        """Let completion-only speech states recover from a playback failure."""
+        self.complete()
+
 
 class PlaySound(ActionNode):
     def __init__(self, sound=vex.SoundType.DOORBELL):

@@ -3,7 +3,9 @@ import os
 import math
 import time
 import re
+import tempfile
 from math import pi, sin, cos, atan2
+from pathlib import Path
 
 from gtts import gTTS
 import google.cloud
@@ -241,7 +243,18 @@ class DriveActuator(Actuator):
         self.robot.robot0.spin_wheels(v_lf, v_rf, v_b)
 
 
+class _SpeechError(RuntimeError):
+    pass
+
+
 class SoundActuator(Actuator):
+    TTS_REQUEST_TIMEOUT= 10.0        # Network timeout for a TTS request
+    CHUNK_SYNTHESIS_TIMEOUT= 25.0  # Total TTS-synthesis wait time per chunk, including fallback
+    CHUNK_IDLE_TIMEOUT= 5.0        # Wait for the speaker to be idle before sending a chunk
+    CHUNK_START_TIMEOUT= 10.0      # Wait for audio transfer or playback to become active
+    CHUNK_PLAYBACK_TIMEOUT= 20.0   # Wait for the active chunk to finish
+    LISTENING_RESUME_DELAY= 2.0    # Delay before resuming the speech input
+
     # ---- Text-to-speech selection ------------------------------------------
     # Edit TTS_API, TTS_VOICE, and TTS_PARAMS below to choose a provider.
     # If the selected provider fails or its API key is missing, speech falls back to gTTS.
@@ -280,10 +293,7 @@ class SoundActuator(Actuator):
         self.playing = False
         self.unpause_handle = None
         self.tts_client = None
-        # Multi-chunk say pipeline state (text_to_mp3)
-        self.speech_pipeline_active = False
-        self._speech_cancelled = False
-        self.play_finished = None
+        self._speech_request = None
         self._speech_task = None
         # Generation counters so we only accept active-to-inactive for the
         # chunk we just started, to avoid waking early or having overlapped plays.
@@ -326,65 +336,57 @@ class SoundActuator(Actuator):
             self.use_gcloud = False
 
     def clear(self):
-        self._cancel_speech_pipeline(cancel_task=True)
+        self._cancel_speech_pipeline()
         super().clear()
 
     def unlock(self, node):
-        abort_pipeline = (self.holder is node and self.speech_pipeline_active)
         super().unlock(node)
-        if abort_pipeline:
-            # Say node stopped early; wake the pipeline without cancelling
-            # the task from inside a normal complete()->unlock path
-            self._cancel_speech_pipeline(cancel_task=False)
+        self._cancel_speech_pipeline()
 
     def unlock_if_held(self, node):
-        abort_pipeline = (self.holder is node and self.speech_pipeline_active)
-        super().unlock_if_held(node)
-        if abort_pipeline:
-            self._cancel_speech_pipeline(cancel_task=False)
+        if self.holder is node:
+            self.unlock(node)
 
-    def _cancel_speech_pipeline(self, cancel_task=True):
-        """Stop current multi-chunk speak; not complete."""
-        self._speech_cancelled = True
-        self.speech_pipeline_active = False
-        if cancel_task and self._speech_task is not None and not self._speech_task.done():
-            self._speech_task.cancel()
-        event = self.play_finished
-        if event is not None:
+    def _cancel_speech_pipeline(self):
+        if self._speech_request is None:
+            return
+        task = self._speech_task
+        self._end_speech_pipeline(stop_playback=True)
+        if task is not None and not task.done():
+            self.robot.loop.call_soon_threadsafe(task.cancel)
+
+    def _end_speech_pipeline(self, stop_playback=False):
+        playing_chunk = self._active_play_gen != 0
+        self._speech_request = None
+        self._speech_task = None
+        self._active_play_gen = 0
+        self.playing = False
+        if stop_playback and playing_chunk:
             try:
-                self.robot.loop.call_soon_threadsafe(event.set)
-            except Exception:
-                try:
-                    event.set()
-                except Exception:
-                    pass
+                self.robot.robot0.sound.stop()
+            except Exception as error:
+                print(f'*** Could not stop speech playback ({type(error).__name__}).')
+        self.robot.loop.call_soon_threadsafe(self._schedule_listening_resume)
+
+    def _schedule_listening_resume(self):
+        if self._speech_request is None and hasattr(self.robot, 'speech_listener'):
+            if self.unpause_handle is not None:
+                self.unpause_handle.cancel()
+            self.unpause_handle = self.robot.loop.call_later(
+                self.LISTENING_RESUME_DELAY, self.robot.speech_listener.unpause
+            )
 
     def status_update(self):
-        if self.robot.robot0.sound.is_active():
-            if not self.playing:
-                self.playing = True
-            if self.speech_pipeline_active and self._active_play_gen:
-                # Record that the current chunk was observed playing successfully
+        active = self.robot.robot0.sound.is_active()
+        if self._speech_request is not None:
+            if active and self._active_play_gen:
                 self._chunk_seen_active_gen = self._active_play_gen
-        else:  # sound is not active
-            if self.playing is True:
-                self.playing = False
-                if self.speech_pipeline_active:
-                    # Only wake after this generation was seen active, then idle.
-                    # Ignore finishes that arrive immediately after arming a play.
-                    # This problem caused silent/cut-off speech.
-                    armed_age = time.monotonic() - self._play_armed_at
-                    if (self.play_finished is not None and
-                            self._chunk_seen_active_gen == self._active_play_gen and
-                            self._active_play_gen != 0 and
-                            armed_age >= self._min_play_s):
-                        self.play_finished.set()
-                    return
-                try:  # might fail if speech isn't up yet
-                    self.unpause_handle = self.robot.loop.call_later(2, self.robot.speech_listener.unpause)
-                except:
-                    pass
-                self.complete()
+        elif active:
+            self.playing = True
+        elif self.playing:
+            self.playing = False
+            self._schedule_listening_resume()
+            self.complete()
 
     def say_text(self, node, text):
         if self.robot.robot0.sound.is_active():
@@ -393,236 +395,168 @@ class SoundActuator(Actuator):
         if self.unpause_handle:
             self.unpause_handle.cancel()
             self.unpause_handle = None
-        self._speech_cancelled = False
+        request = object()
+        self._speech_request = request
         add_to_transcript(self.robot.character_name + ": " + text)
         hacked_text = self.apply_pronunciation_hacks(text)
-        self.robot.loop.call_soon_threadsafe(self.launch_text_to_mp3, hacked_text)
+        self.robot.loop.call_soon_threadsafe(self.launch_text_to_mp3, node, hacked_text, request)
 
     def apply_pronunciation_hacks(self, text):
         "TODO: this function should use a list of substitutions that is user-extensible."
         hacked_text = re.sub(r'\bVEX\s+AIM\b', 'veks aim', text)
         return hacked_text
 
-    def launch_text_to_mp3(self, text):
-        self._speech_task = self.robot.loop.create_task(self.text_to_mp3(text))
+    def launch_text_to_mp3(self, node, text, request):
+        if self._speech_request is request:
+            self._speech_task = self.robot.loop.create_task(self.text_to_mp3(node, text, request))
 
-    async def _synthesize_async(self, chunk, speech_file_path):
-        """Run blocking TTS in a thread so playback can overlap with prefetch."""
+    def _read_synthesized_chunk(self, text):
+        # After a timeout or abort, the executor job can still be running.
+	    # Give it its own file so late results won't overwrite playback buffers.
+       
+        with tempfile.NamedTemporaryFile(suffix='.mp3', delete=False) as staging:
+            path = Path(staging.name)
+        try:
+            self.synthesize_to_file(text, path)
+            return path.read_bytes()
+        finally:
+            path.unlink(missing_ok=True)
+
+    async def _synthesize_async(self, chunk, index):
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(
-            None, self.synthesize_to_file, chunk, speech_file_path
-        )
+        try:
+            return await asyncio.wait_for(
+                loop.run_in_executor(None, self._read_synthesized_chunk, chunk),
+                self.CHUNK_SYNTHESIS_TIMEOUT,
+            )
+        except asyncio.TimeoutError as error:
+            raise _SpeechError(f'chunk {index + 1}: synthesis timed out') from error
+        except Exception as error:
+            raise _SpeechError(
+                f'chunk {index + 1}: synthesis failed ({type(error).__name__})'
+            ) from error
 
-    def _speech_aborted(self):
-        return self._speech_cancelled or self.holder is None
+    def _check_speech_request(self, request):
+        if self._speech_request is not request:
+            raise asyncio.CancelledError
 
-    async def _wait_until_sound_idle(self, timeout_s=5.0):
-        """Wait until robot sound is inactive. Never hang on a stale playing flag."""
-        remaining = timeout_s
-        while remaining > 0:
-            if self._speech_aborted():
-                return
+    async def _wait_until_sound_idle(self, request, index):
+        deadline = time.monotonic() + self.CHUNK_IDLE_TIMEOUT
+        while True:
+            self._check_speech_request(request)
             if not self.robot.robot0.sound.is_active():
-                self.playing = False
                 return
+            if time.monotonic() >= deadline:
+                raise _SpeechError(f'chunk {index + 1}: speaker did not become idle')
             await asyncio.sleep(0.02)
-            remaining -= 0.02
-        # Timed out: clear local flag and proceed so we never block speech forever.
-        if self.robot.robot0.sound.is_active():
-            print('*** Sound still active before next chunk; proceeding anyway.')
-        self.playing = False
 
-    async def _wait_for_chunk_playback(self, play_gen):
-        """Wait for this chunk to start after arming, then end. 
-        Don't treat the ones not started yet or old active as done.
-        """
-        warned = False
-        elapsed = 0.0
-        # observe THIS generation become active after play_local_file.
-        print(f'wait_for_chunk_playback {play_gen=} {self._chunk_seen_active_gen=}')
-        while not self._speech_aborted():
-            if self._chunk_seen_active_gen == play_gen:
+    async def _wait_for_chunk_playback(self, request, index):
+        play_gen = self._active_play_gen
+        deadline = time.monotonic() + self.CHUNK_START_TIMEOUT
+        while self._chunk_seen_active_gen != play_gen:
+            self._check_speech_request(request)
+            now = time.monotonic()
+            # Polling can miss a state change. 
+            # After the setup window, use the direct read (earlier clip's status might be stale).
+            if now - self._play_armed_at >= self._min_play_s and self.robot.robot0.sound.is_active():
                 break
-            # Ultra-short clip: finish already signaled for this gen.
-            if (self.play_finished.is_set() and
-                    self._chunk_seen_active_gen == play_gen):
-                print('ultra-short-clip: returning True')
-                return True
+            if now >= deadline:
+                raise _SpeechError(f'chunk {index + 1}: playback did not start')
             await asyncio.sleep(0.01)
-            elapsed += 0.01
-            if not warned and elapsed >= 10.0:
-                print('*** Still waiting for speech chunk to become active...')
-                warned = True
-            # Fallback: if robot never toggles is_active but enough time passed since arming, 
-            # poll is_active once more and accept a late rising edge.
-            if (elapsed >= self._min_play_s and
-                    self.robot.robot0.sound.is_active() and
-                    self._active_play_gen == play_gen):
-                self._chunk_seen_active_gen = play_gen
-                self.playing = True
-                break
-        else:
-            print('while ends due to speech aborted: returning False')
-            return False
 
-        if self._speech_aborted():
-            print('1st speech_aborted() is True')
-            return False
-
-        # Wait for active-to-inactive for this generation.
-        # If status_update ignored an early finish edge inside_min_play_s,
-        # we still complete once the robot is idle after that window.
-        while not self._speech_aborted():
-            if self.play_finished.is_set():
-                return True
-            if (self._chunk_seen_active_gen == play_gen and
-                    not self.robot.robot0.sound.is_active() and
-                    (time.monotonic() - self._play_armed_at) >= self._min_play_s):
-                return True
+        deadline = time.monotonic() + self.CHUNK_PLAYBACK_TIMEOUT
+        while True:
+            self._check_speech_request(request)
+            now = time.monotonic()
+            if now - self._play_armed_at >= self._min_play_s and not self.robot.robot0.sound.is_active():
+                return
+            if now >= deadline:
+                raise _SpeechError(f'chunk {index + 1}: playback did not finish')
             await asyncio.sleep(0.01)
-        print('2nd speech_aborted() is true')
-        return False
 
-    async def text_to_mp3(self, text):
-        """Split long text, TTS with two buffers, complete only when all are done."""
+    @staticmethod
+    async def _discard_prefetch(task):
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def text_to_mp3(self, node, text, request):
+        """Play the entire speech in order, or end it at the first failed chunk."""
+        self._check_speech_request(request)
         chunks = chunk_speech_text(text)
-        print(f'{len(chunks)=}')
         if not chunks:
-            if not self._speech_aborted():
-                self.complete()
+            self._end_speech_pipeline()
+            node.complete()
             return
 
-        temp_dir = os.getenv('TEMP', '/tmp')
-        buffers = [
-            os.path.join(temp_dir, 'vex_speech_a.mp3'),
-            os.path.join(temp_dir, 'vex_speech_b.mp3'),
-        ]
-
-        self.speech_pipeline_active = True
-        self.play_finished = asyncio.Event()
-        self._play_gen = 0
-        self._active_play_gen = 0
-        self._chunk_seen_active_gen = 0
-        self.playing = False
-        prefetch_task = None
+        temp_dir = Path(os.getenv('TEMP', '/tmp'))
+        buffers = [temp_dir / 'vex_speech_a.mp3', temp_dir / 'vex_speech_b.mp3']
+        prefetch = None
+        failure = None
+        completed = False
+        index = 0
 
         try:
             self.robot.speech_listener.pause()
-            await self._synthesize_async(chunks[0], buffers[0])
-            if self._speech_aborted():
-                return
-
-            i = 0
-            while i < len(chunks):
-                print(f'{i=}  {len(chunks)=}')
-                if self._speech_aborted():
-                    return
-
-                buf = buffers[i % 2]
-                next_buf = buffers[(i + 1) % 2]
-
-                # Prefetch next chunk into the other buffer while this one plays
-                prefetch_task = None
-                if i + 1 < len(chunks):
-                    prefetch_task = asyncio.create_task(
-                        self._synthesize_async(chunks[i + 1], next_buf)
+            audio = await self._synthesize_async(chunks[index], index)
+            while index < len(chunks):
+                self._check_speech_request(request)
+                if index + 1 < len(chunks):
+                    prefetch = asyncio.create_task(
+                        self._synthesize_async(chunks[index + 1], index + 1)
                     )
 
-                # Ensure previous audio is fully idle before starting this chunk
-                await self._wait_until_sound_idle()
-                if self._speech_aborted():
-                    if prefetch_task is not None:
-                        prefetch_task.cancel()
-                        try:
-                            await prefetch_task
-                        except asyncio.CancelledError:
-                            pass
-                    print('speech aborted 1: returning nothing')
-                    return
-
+                await self._wait_until_sound_idle(request, index)
+                buffer = buffers[index % 2]
+                buffer.write_bytes(audio)
                 try:
                     self._play_gen += 1
-                    play_gen = self._play_gen
-                    self.play_finished.clear()
-                    self.playing = False
-                    self._chunk_seen_active_gen = 0
-                    # Arm generation only when issuing play;
-                    # add timestamp so stale inactive edges right after arming are directly ignored.
-                    self._active_play_gen = play_gen
+                    self._active_play_gen = self._play_gen
                     self._play_armed_at = time.monotonic()
-                    self.robot.robot0.sound.play_local_file(
-                        buf, self.robot.sound_volume
-                    )
-                except vex.aim.InvalidSoundFileException:
-                    # Last-resort: split this chunk further and retry; no text loss.
+                    self.robot.robot0.sound.play_local_file(str(buffer), self.robot.sound_volume)
+                except vex.aim.InvalidSoundFileException as error:
                     self._active_play_gen = 0
-                    if prefetch_task is not None:
-                        prefetch_task.cancel()
-                        try:
-                            await prefetch_task
-                        except asyncio.CancelledError:
-                            pass
-                        prefetch_task = None
-                    parts = force_split_chunk(chunks[i])
-                    if len(parts) <= 1:
-                        # Cannot split further; drop to a hard half-cut as emergency fallback.
-                        mid = max(1, len(chunks[i]) // 2)
-                        parts = [chunks[i][:mid], chunks[i][mid:]]
-                        parts = [p for p in parts if p]
-                    print(
-                        f'*** Speech chunk too long ({len(chunks[i])} chars). '
-                        f'Splitting into {len(parts)} pieces and retrying...'
-                    )
-                    chunks = chunks[:i] + parts + chunks[i + 1:]
-                    await self._synthesize_async(chunks[i], buf)
-                    if self._speech_aborted():
-                        print('speech aborted 2: returning nothing')
-                        return
+                    await self._discard_prefetch(prefetch)
+                    prefetch = None
+                    self._check_speech_request(request)
+
+                    # The robot rejected the file before playback. Split and
+                    # retry this chunk in place; preserve the rest of the text.
+                    chunk = chunks[index]
+                    parts = force_split_chunk(chunk)
+                    if len(parts) < 2:
+                        midpoint = len(chunk) // 2
+                        if midpoint == 0:
+                            raise _SpeechError(f'chunk {index + 1}: robot rejected the audio') from error
+                        parts = [chunk[:midpoint], chunk[midpoint:]]
+                    chunks[index:index + 1] = parts
+                    audio = await self._synthesize_async(chunks[index], index)
                     continue
 
-                finished_ok = await self._wait_for_chunk_playback(play_gen)
-                print(f'chunk playback: {finished_ok=}')
+                await self._wait_for_chunk_playback(request, index)
                 self._active_play_gen = 0
-                if self._speech_aborted() or not finished_ok:
-                    if prefetch_task is not None:
-                        prefetch_task.cancel()
-                        try:
-                            await prefetch_task
-                        except asyncio.CancelledError:
-                            pass
-                    print('speech aborted 3: returning nothing')
-                    return
+                index += 1
+                if prefetch is not None:
+                    # A failed prefetch ends the speech after the current clip finishes. We do not advance past the failed chunk.
+                    audio = await prefetch
+                    prefetch = None
 
-                if prefetch_task is not None:
-                    await prefetch_task
-                    prefetch_task = None
-
-                i += 1
-
-            if not self._speech_aborted():
-                try:
-                    self.unpause_handle = self.robot.loop.call_later(
-                        2, self.robot.speech_listener.unpause
-                    )
-                except Exception:
-                    pass
-                # Clear pipeline flag before complete() so unlock-on-complete is not seen as an early abort
-                self.speech_pipeline_active = False
-                self.complete()
-        except asyncio.CancelledError:
-            self._speech_cancelled = True
-            raise
+            completed = True
+        except _SpeechError as error:
+            failure = str(error)
+        except Exception as error:
+            failure = f'chunk {index + 1}: speech playback failed ({type(error).__name__})'
         finally:
-            self.speech_pipeline_active = False
-            self._active_play_gen = 0
-            if prefetch_task is not None and not prefetch_task.done():
-                prefetch_task.cancel()
-                try:
-                    await prefetch_task
-                except (asyncio.CancelledError, Exception):
-                    pass
-            print('fell through bottom')
-
+            await self._discard_prefetch(prefetch)
+            if self._speech_request is request:
+                self._end_speech_pipeline(stop_playback=not completed)
+                if completed:
+                    node.complete()
+                elif failure is not None:
+                    print(f'*** Speech failed: {failure}')
+                    node.speech_failed(failure)
+                else:
+                    self.unlock_if_held(node)
 
     def get_tts_config(self):
         """Return the provider settings (api, voice, params) configured on this SoundActuator."""
@@ -650,7 +584,7 @@ class SoundActuator(Actuator):
             print(f'*** TTS provider ({api or "google"}) failed: {e}. Falling back to gTTS.')
         # Fallback synthesizer (also the normal path when no Google credentials).
         try:
-            gTTS(text=text, lang='en').save(speech_file_path)
+            gTTS(text=text, lang='en', timeout=self.TTS_REQUEST_TIMEOUT).save(speech_file_path)
         except Exception as e:
             print(f'*** gTTS fallback failed: {e}')
             raise
@@ -668,7 +602,9 @@ class SoundActuator(Actuator):
         response = self.tts_client.synthesize_speech(
             input = synthesis_input,
             voice = tts_voice,
-            audio_config = self.tts_audio_config
+            audio_config = self.tts_audio_config,
+            timeout = self.TTS_REQUEST_TIMEOUT,
+            retry = None,
         )
         with open(speech_file_path, 'wb') as out:
             out.write(response.audio_content)
@@ -692,7 +628,10 @@ class SoundActuator(Actuator):
         )
         if 'voice_settings' in params:
             convert_kwargs['voice_settings'] = params['voice_settings']
-        audio = self.eleven_client.text_to_speech.convert(**convert_kwargs)
+        audio = self.eleven_client.text_to_speech.convert(
+            **convert_kwargs,
+            request_options={'timeout_in_seconds': self.TTS_REQUEST_TIMEOUT, 'max_retries': 0},
+        )
         with open(speech_file_path, 'wb') as out:
             for chunk in audio:
                 if chunk:
@@ -702,6 +641,7 @@ class SoundActuator(Actuator):
         client = getattr(getattr(self.robot, 'openai_client', None), 'client', None)
         if client is None:
             raise RuntimeError('OpenAI client unavailable (no OPENAI_API_KEY?)')
+        client = client.with_options(timeout=self.TTS_REQUEST_TIMEOUT, max_retries=0)
         model = params.get('model', 'gpt-4o-mini-tts')
         voice_name = voice or params.get('voice', 'alloy')
         with client.audio.speech.with_streaming_response.create(
