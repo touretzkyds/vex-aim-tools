@@ -49,6 +49,10 @@ class OpenAIClient():
             self._pin_note_text(filename)
 
     def query(self, query_text):
+        if self.messages[-1]['content'] == "#noaction":
+            self.messages.pop() # pop the "#noaction" reply
+            self.messages.pop() # pop user (query)
+            self.messages.pop() # pop system (worldmap prompt)
         self.messages.append({'role': 'system', 'content': self.robot.world_map.get_prompt()})
         self.messages.append({'role': 'user', 'content': query_text})
         self.robot.loop.call_soon_threadsafe(self.launch_openai_query)

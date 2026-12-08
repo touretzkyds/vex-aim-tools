@@ -121,7 +121,7 @@ class SaveImage(StateNode):
 
 
 class AskLLM(StateNode):
-    "Send a query to GPT and wait for a reply"
+    "Send a query to the LLM and wait for a reply"
 
     def __init__(self, query_text=None):
         super().__init__()
@@ -131,11 +131,11 @@ class AskLLM(StateNode):
         super().start(event)
         if isinstance(event, SpeechEvent):
             self.query_text = event.string
-        self.robot.ask_gpt(self.query_text)
+        self.robot.ask_llm(self.query_text)
 
 
-class SendGPTCamera(StateNode):
-    "Send current camera image to GPT"
+class SendLLMCamera(StateNode):
+    "Send current camera image to the LLM"
 
     def __init__(self, instruction=None):
         super().__init__()
@@ -143,12 +143,12 @@ class SendGPTCamera(StateNode):
 
     def start(self, event=None):
         super().start(event)
-        self.robot.send_gpt_camera(instruction=self.instruction)
+        self.robot.send_llm_camera(instruction=self.instruction)
         self.post_completion()
 
 
 class AskLLMCamera(StateNode):
-    "Send a query to GPT"
+    "Send a query to the LLM"
 
     def __init__(self, query_text=None):
         super().__init__()
@@ -158,10 +158,10 @@ class AskLLMCamera(StateNode):
         super().start(event)
         if isinstance(event, SpeechEvent):
             self.query_text = event.string
-        self.robot.ask_gpt_camera(self.query_text)
+        self.robot.ask_llm_camera(self.query_text)
 
 
-class GPTOneShot(StateNode):
+class LLMOneShot(StateNode):
     def __init__(self, query_text=None):
         super().__init__()
         self.query_text = query_text
@@ -169,7 +169,7 @@ class GPTOneShot(StateNode):
 
     def start(self, event=None):
         super().start(event)
-        self.robot.gpt_oneshot(self.query_text, self.image)
+        self.robot.llm_oneshot(self.query_text, self.image)
 
 
 class TagDetection(StateNode):

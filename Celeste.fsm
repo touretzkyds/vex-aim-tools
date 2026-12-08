@@ -271,7 +271,7 @@ class Celeste(StateMachineProgram):
         
 
     class LooseSpec(ObjectSpecNode):
-        """Spec lookup for names coming from GPT, so they are untrusted:
+        """Spec lookup for names coming from LLM, so they are untrusted:
         raises if the spec is empty or an invalid regex.  get_object_from_spec
         matching is anchored and case-sensitive ('ball' never matches
         'SportsBall'), so when it misses, retry as a case-insensitive
@@ -323,7 +323,10 @@ class Celeste(StateMachineProgram):
             if non_speech_commands:
                 add_to_transcript(f'Actions: {non_speech_commands}')
             if dispatch_node.add_tasks(commands):
-                self.post_failure()  # added to active task list so nothing to do here
+                if annotation == "pop_task":
+                    self.post_success()  # use a =Next=> transition to dispatch
+                else:
+                    self.post_failure()  # added to active task list so nothing to do here
             else:
                 self.post_data(commands)  # start a fresh task list
 
@@ -604,7 +607,7 @@ class Celeste(StateMachineProgram):
           print(event.data)
           super().start(event)
 
-    class CmdSendCamera(SendGPTCamera):
+    class CmdSendCamera(SendLLMCamera):
         def start(self,event):
             print(event.data)
             super().start(event)
@@ -766,6 +769,7 @@ class Celeste(StateMachineProgram):
         check: self.CheckResponse()
         check =D(list)=> {dispatch, loop}
         check =F=> loop  # failure indicates we want to bypass dispatch
+        check =S=> StateNode() =Next=> {dispatch, loop} # success pops the current task
 
         reset_fsm: Say(["I'm awake", "state machine reset", "I'm back on the job",
                         "I'm ready for you", "You have my attention",
@@ -794,7 +798,7 @@ class Celeste(StateMachineProgram):
         dispatch =D(re.compile('#act '))=> self.CmdAct() =CNext=> dispatch
         dispatch =D(re.compile('#playnotes '))=> self.CmdPlayNotes() =CNext=> dispatch
         dispatch =D(re.compile('#camera$'))=> self.CmdSendCamera() =C=>
-            AskLLM("Please respond to the query using the camera image.") =LLMTrans()=> check
+            AskLLM("Please respond to the query using the camera image.") =LLMTrans("pop_task")=> check
         dispatch =D()=> Print(prefix='Unrecognized #-command: ') =Next=> dispatch
         dispatch =C=> loop
 

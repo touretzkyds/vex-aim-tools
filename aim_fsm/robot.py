@@ -187,19 +187,19 @@ class Robot():
     def is_moving(self):
         return not self.robot0.is_stopped()
 
-    def ask_gpt(self, query_text):
+    def ask_llm(self, query_text):
         self.openai_client.query(query_text)
 
-    def gpt_note_for_later(self,text):
+    def llm_note_for_later(self,text):
         self.openai_client.note_for_later(text)
 
-    def send_gpt_camera(self, instruction=None):
+    def send_llm_camera(self, instruction=None):
         self.openai_client.send_camera_image(instruction=instruction)
 
-    def ask_gpt_camera(self, query_text):
+    def ask_llm_camera(self, query_text):
         self.openai_client.camera_query(query_text)
 
-    def gpt_oneshot(self, query_text, image=None):
+    def llm_oneshot(self, query_text, image=None):
         self.openai_client.oneshot_query(query_text, image)
 
     def show_pose(self):
