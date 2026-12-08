@@ -614,6 +614,10 @@ class Celeste(StateMachineProgram):
             self.text = event.data[5:]
             super().start(event)
 
+        def speech_failed(self, details):
+            self.unlock_held_actuators()
+            self.post_failure(details)
+
     class CmdGlow(Glow):
         def start(self,event):
             print(f"CmdGlow:  '{event.data}'")
@@ -796,6 +800,7 @@ class Celeste(StateMachineProgram):
 
         say: self.CmdSay() =CNext=> dispatch
         say =T(60)=> PlayMediaFile("reset_fsm.mp3") =Next=> dispatch  # safety
+        say =F=> StateNode() =Next=> dispatch
 
         script: self.CmdScript()
         script =C=> Say("Script loaded") =CNext=> dispatch
