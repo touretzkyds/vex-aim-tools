@@ -4,7 +4,7 @@ from pathlib import Path
 from aim_fsm import *
 
 CHARACTER_NAME = "Celeste"  # built on Celeste 1.5
-CHARACTER_VERSION = "1.0"
+CHARACTER_VERSION = "1.1"
 
 emoji_list = ', '.join([key.lower() for (key,value) in vars(vex.EmojiType).items()
                         if isinstance(value, vex.EmojiType)])
