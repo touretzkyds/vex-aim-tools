@@ -764,7 +764,7 @@ class Celeste(StateMachineProgram):
 
         loop: StateNode()
         loop =Hear()=> AskLLM() =LLMTrans()=> check
-        loop =T(2)=> AskLLM("#autonomous") =LLMTrans()=> check
+        loop =T(5)=> AskLLM("#autonomous") =LLMTrans()=> check
 
         check: self.CheckResponse()
         check =D(list)=> {dispatch, loop}

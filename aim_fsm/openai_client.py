@@ -20,7 +20,7 @@ default_preamble = """
 
 class OpenAIClient():
     # DEFAULT_MODEL = 'gpt-4o'
-    DEFAULT_MODEL = 'gpt-5.5'
+    DEFAULT_MODEL = 'gpt-6.2-sol'
     VECTOR_STORE_EXPIRY_DAYS = 1
     MAX_SEARCH_RESULTS = 5
     def __init__(self, robot, model=DEFAULT_MODEL, use_moderation=False):
