@@ -122,6 +122,9 @@ new_preamble = f"""
   the last position of every object on it, so never tell the user you cannot
   remember where something is if it appears on the world map.
 
+  To delete an object from the worldmap, output the string "#deleteobj NAME" without
+  the quotes, where NAME is the name of the object, such as OrangeBarrel.a.
+
   # MUSICAL NOTES SECTION.
   You can play musical notes ranging from C5 (middle C) to A8.
   For a sharp write C#5.
@@ -233,7 +236,7 @@ new_preamble = f"""
 
 class Celeste(StateMachineProgram):
 
-    SEARCH_FAIL_MSG = "I turned all the way around but could not find %s."
+    SEARCH_FAIL_MSG = "Announce that I turned all the way around but could not find %s."
 
     def __init__(self):
         super().__init__(character_name=CHARACTER_NAME,
@@ -244,11 +247,11 @@ class Celeste(StateMachineProgram):
         self.robot.world_map.prompt_hooks.append(self.get_task_list)
 
     def picked_up_character(self):
-        self.robot.gpt_note_for_later("You have been picked up.")
+        self.robot.llm_note_for_later("You have been picked up.")
 
     def put_down_character(self):
         self.stop_children()
-        self.robot.gpt_note_for_later("You were picked up but have now been put down.")
+        self.robot.llm_note_for_later("You were picked up but have now been put down.")
         self.children['putdown'].start()
 
     def start(self):
@@ -317,6 +320,8 @@ class Celeste(StateMachineProgram):
                 # print(f'Failing for {lines=}')
                 self.post_failure()
                 return
+            elif annotation == 'failure':
+                self.post_failure()
             # Convert raw text lines to #say commands.
             commands = [line if line.startswith('#') else ('#say ' + line) for line in lines]
             non_speech_commands = [line for line in lines if line.startswith('#')]
@@ -428,6 +433,8 @@ class Celeste(StateMachineProgram):
             self.filler_fn = filler_fn
             
         def start(self,event=None):
+            dispatch_node = self.parent.children['dispatch']
+            dispatch_node.abort()
             self.query_text = self.query_template % self.filler_fn()
             print('CmdFailed:', self.query_text)
             super().start()
@@ -714,6 +721,20 @@ class Celeste(StateMachineProgram):
             super().start()
 
 
+    class CmdDeleteObj(StateNode):
+        def start(self, event):
+            super().start()
+            print(event.data)
+            spec = event.data.split(' ')
+            if len(spec) > 0:
+                objname = spec[1]
+                if objname in self.robot.world_map.objects:
+                    self.robot.world_map.delete_object(objname)
+                    self.post_completion()
+                    return
+            self.post_failure()
+                    
+
     class IterateDispatch(StateNode):
         """Iterates over the task lists; completes when done."""
         def __init__(self):
@@ -763,16 +784,16 @@ class Celeste(StateMachineProgram):
         putdown: Say(["I'm good", "Okay then", "I'm back", "Now then"]) =C=> loop
 
         loop: StateNode()
-        loop =Hear()=> AskLLM() =LLMTrans()=> check
-        loop =T(5)=> AskLLM("#autonomous") =LLMTrans()=> check
+        loop =Hear()=> utterance_to_llm:AskLLM() =LLMTrans()=> check
+        # loop =T(5)=> autonomous:AskLLM("#autonomous") =LLMTrans()=> check
 
         check: self.CheckResponse()
         check =D(list)=> {dispatch, loop}
         check =F=> loop  # failure indicates we want to bypass dispatch
         check =S=> StateNode() =Next=> {dispatch, loop} # success pops the current task
 
-        reset_fsm: Say(["I'm awake", "state machine reset", "I'm back on the job",
-                        "I'm ready for you", "You have my attention",
+        reset_fsm: Say(["I'm reset", "state machine reset", "I'm back on the job",
+                        "I'm ready", "You have my attention",
                         "I'm listening", "Let's go", "I'm back"]) =C=> loop
 
         dispatch: self.IterateDispatch()
@@ -797,6 +818,7 @@ class Celeste(StateMachineProgram):
         dispatch =D(re.compile('#emoji '))=> self.CmdEmoji() =CNext=> dispatch
         dispatch =D(re.compile('#act '))=> self.CmdAct() =CNext=> dispatch
         dispatch =D(re.compile('#playnotes '))=> self.CmdPlayNotes() =CNext=> dispatch
+        dispatch =D(re.compile('#deleteobj '))=> deleteobj
         dispatch =D(re.compile('#camera$'))=> self.CmdSendCamera() =C=>
             AskLLM("Please respond to the query using the camera image.") =LLMTrans("pop_task")=> check
         dispatch =D()=> Print(prefix='Unrecognized #-command: ') =Next=> dispatch
@@ -829,10 +851,14 @@ class Celeste(StateMachineProgram):
 
         pickup: self.CmdPickup()
         pickup =CNext=> dispatch
-        pickup =F=> StateNode() =Next=> dispatch
+        pickup =F=> self.CmdFailed("The pickup action failed") =LLMTrans("failure")=> check
 
         search: self.CmdSearch()
         search =CNext=> dispatch
         search =F=> self.CmdFailed(self.SEARCH_FAIL_MSG, lambda : search.object_spec) =LLMTrans("failure")=> check
+
+        deleteobj: self.CmdDeleteObj()
+        deleteobj =CNext=> dispatch
+        deleteobj =F=> self.CmdFailed("Delete failed because there is no object with that name in the world map") =LLMTrans("failure")=> check
 
     }

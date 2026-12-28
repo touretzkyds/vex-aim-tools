@@ -29,6 +29,7 @@ class CameraImageProvider(QQuickImageProvider):
 
         self._status: Optional[dict] = None
         self._aruco_detector: Optional[Any] = None
+        self._barrel_detector: Optional[Any] = None
         self._user_hook: Optional[Callable[[Any], Any]] = None
         self._robot_ref: Optional[Any] = None
         self._crosshair_enabled = False
@@ -44,6 +45,10 @@ class CameraImageProvider(QQuickImageProvider):
 
     def set_aruco_detector(self, detector: Optional[Any]) -> None:
         self._aruco_detector = detector
+        self._refresh_annotation()
+
+    def set_barrel_detector(self, detector: Optional[Any]) -> None:
+        self._barrel_detector = detector
         self._refresh_annotation()
 
     def set_user_hook(self, hook: Optional[Callable[[Any], Any]]) -> None:
@@ -158,6 +163,7 @@ class CameraImageProvider(QQuickImageProvider):
                 annotated,
                 status,
                 int(AIVISION_RESOLUTION_SCALE) or 1,
+                self._barrel_detector,
                 self._aruco_detector,
             )
             if isinstance(maybe, _np.ndarray) and maybe.ndim == 3:

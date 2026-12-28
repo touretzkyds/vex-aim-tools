@@ -45,7 +45,8 @@ class CamViewer(QObject):
 
         self._provider = CameraImageProvider()
         self._provider.set_robot_ref(robot)
-        self._provider.set_status(self._resolve_status())
+        self._provider.set_status(robot.robot0.status)
+        self._provider.set_barrel_detector(robot.barrel_detector)
         self._provider.set_aruco_detector(getattr(robot, "aruco_detector", None))
         if user_annotate_function is not None:
             self._provider.set_user_hook(user_annotate_function)
@@ -186,7 +187,8 @@ class CamViewer(QObject):
         if frame_id is not None and frame_id == self._last_frame_id:
             return
 
-        self._provider.set_status(self._resolve_status())
+        self._provider.set_status(self._robot.robot0.status)
+        self._provider.set_barrel_detector(self._robot.barrel_detector)
         self._provider.set_aruco_detector(getattr(self._robot, "aruco_detector", None))
         user_hook = self._resolve_user_hook()
         hook_sig = self._hook_signature(user_hook)
@@ -218,19 +220,6 @@ class CamViewer(QObject):
         if func is not None and owner is not None:
             return (owner, func)
         return hook
-
-    def _resolve_status(self):
-        status = getattr(self._robot, "status", None)
-        if self._status_has_aivision(status):
-            return status
-
-        robot0 = getattr(self._robot, "robot0", None)
-        if robot0 is not None:
-            try:
-                status = getattr(robot0, "status", None)
-            except Exception:
-                status = None
-        return status
 
     @staticmethod
     def _status_has_aivision(status) -> bool:

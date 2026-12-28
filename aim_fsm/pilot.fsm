@@ -271,10 +271,11 @@ class PilotToObject(PilotBase):
         DEGREES_PER_PIXEL = 0.0829
         def start(self, event=None):
             obj = self.parent.object
+            scale = 1 if isinstance(obj, BarrelObj) else AIVISION_RESOLUTION_SCALE
             if obj.is_visible:
                 if hasattr(obj, 'spec'):   # aivision object
                     spec = self.parent.object.spec
-                    pixel_error = self.robot.camera.center[0] - (spec['originx'] + spec['width']/2)*AIVISION_RESOLUTION_SCALE
+                    pixel_error = self.robot.camera.center[0] - (spec['originx'] + spec['width']/2)*scale
                 elif hasattr(obj, 'marker'): # aruco marker
                     center = np.mean(obj.marker.corners, axis=1)
                     pixel_error = self.robot.camera.center[0] - center[0,0]

@@ -670,11 +670,13 @@ class KickActuator(Actuator):
 
     def kick(self, node, kicktype):
         self.lock(node)
+        self.robot.world_map.pause_visibility()
         self.robot.robot0.kicker.kick(kicktype)
         self.robot.loop.call_soon_threadsafe(self.set_delayed_completion)
 
     def place(self, node):
         self.lock(node)
+        self.robot.world_map.pause_visibility()
         self.robot.robot0.kicker.place()
         self.robot.loop.call_soon_threadsafe(self.set_delayed_completion)
 

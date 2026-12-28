@@ -49,6 +49,7 @@ class Robot():
         self.rrt = RRT(self)
         self.path_planner= PathPlanner(self)
         self.path_viewer = None
+        self.barrel_detector = None
         self.aruco_detector = None
         acts = [DriveActuator(self), SoundActuator(self), KickActuator(self),
                 LEDsActuator(self), DisplayActuator(self)]
@@ -62,6 +63,10 @@ class Robot():
         self.frame_count = 0    # camera images received so far
         self.moving_frame = 0   # last camera image when robot was moving
         self.status = self.robot0._ws_status_thread.current_status['robot']
+        if len(self.status['name']) == 7 and self.status['name'][0:3] == 'AIM':
+            self.name = 'AIM-' + self.status["unique_id"][2:]
+        else:
+            self.name = self.status['name']
         robot0._ws_status_thread.callback = self.status_callback
         robot0._ws_img_thread.callback = self.image_callback
         robot0.vision.get_camera_image()  # start the image stream
@@ -174,7 +179,7 @@ class Robot():
         roll = self.robot0.inertial.get_roll()
         attitude_threshold = 8  # degrees
         if abs(x) > gyro_threshold or abs(y) > gyro_threshold or \
-           abs(pitch) > attitude_threshold or abs(roll) > attitude_threshold:
+           abs(pitch) > attitude_threshold or 30 > abs(roll) > attitude_threshold:
             if not self.was_picked_up:
                 print(f"=== [Gyro  x: {x}  y: {y}  threshold: {gyro_threshold}]   " +
                       f"[Inertial  pitch: {pitch}  roll: {roll}  threshold: {attitude_threshold}]")

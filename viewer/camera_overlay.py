@@ -4,17 +4,12 @@ from __future__ import annotations
 
 from typing import Iterable, Optional
 
-import numpy as _np
-
-try:  # OpenCV provides fast drawing primitives when available.
-    import cv2 as _cv2  # type: ignore
-except Exception:  # pragma: no cover - optional dependency
-    _cv2 = None  # type: ignore
-
+import numpy as np
+import cv2
 
 _AI_NAME_COLORS = {
     "SportsBall": (255, 255, 0),      # Legacy: yellow (255, 255, 0)
-    "OrangeBarrel": (255, 50, 50),    # Legacy: red (255, 50, 50)
+    "OrangeBarrel": (255, 100, 50),    # Legacy: red (255, 50, 50)
     "BlueBarrel": (50, 100, 255),     # Legacy: (50, 100, 255)
     "Robot": (255, 255, 255),         # Legacy: white (255, 255, 255)
 }
@@ -25,7 +20,7 @@ def _clamp(value: int, lower: int, upper: int) -> int:
     return max(lower, min(upper, value))
 
 
-def _draw_rect_numpy(img: _np.ndarray, x0: int, y0: int, x1: int, y1: int, color: tuple[int, int, int]) -> None:
+def _draw_rect_numpy(img: np.ndarray, x0: int, y0: int, x1: int, y1: int, color: tuple[int, int, int]) -> None:
     h, w = img.shape[:2]
     x0 = _clamp(x0, 0, w - 1)
     x1 = _clamp(x1, 0, w - 1)
@@ -41,7 +36,7 @@ def _draw_rect_numpy(img: _np.ndarray, x0: int, y0: int, x1: int, y1: int, color
     img[y0:y1 + 1, x1] = color
 
 
-def _draw_line_numpy(img: _np.ndarray, x0: int, y0: int, x1: int, y1: int, color: tuple[int, int, int]) -> None:
+def _draw_line_numpy(img: np.ndarray, x0: int, y0: int, x1: int, y1: int, color: tuple[int, int, int]) -> None:
     h, w = img.shape[:2]
     x0 = _clamp(x0, 0, w - 1)
     x1 = _clamp(x1, 0, w - 1)
@@ -66,9 +61,7 @@ def _draw_line_numpy(img: _np.ndarray, x0: int, y0: int, x1: int, y1: int, color
             y += sy
 
 
-def draw_aiobj_boxes(img_rgb: _np.ndarray, items: Iterable[dict], scale: int) -> None:
-    if img_rgb is None or img_rgb.ndim != 3:
-        return
+def draw_aiobj_boxes(img_rgb: np.ndarray, items: Iterable[dict], scale: int) -> None:
     for item in items:
         try:
             x = int(round(item.get("originx", 0) * scale))
@@ -81,16 +74,10 @@ def draw_aiobj_boxes(img_rgb: _np.ndarray, items: Iterable[dict], scale: int) ->
         color = _AI_NAME_COLORS.get(name, _DEFAULT_COLOR)
         x1 = x + max(0, w - 1)
         y1 = y + max(0, h - 1)
-        if _cv2 is not None:  # pragma: no cover - exercised when OpenCV present
-            try:
-                _cv2.rectangle(img_rgb, (x, y), (x1, y1), color, thickness=4, lineType=_cv2.LINE_8)
-                continue
-            except Exception:
-                pass
-        _draw_rect_numpy(img_rgb, x, y, x1, y1, color)
+        cv2.rectangle(img_rgb, (x, y), (x1, y1), color, thickness=4, lineType=cv2.LINE_8)
 
 
-def draw_tag_quads(img_rgb: _np.ndarray, items: Iterable[dict], scale: int) -> None:
+def draw_tag_quads(img_rgb: np.ndarray, items: Iterable[dict], scale: int) -> None:
     if img_rgb is None or img_rgb.ndim != 3:
         return
     for item in items:
@@ -104,60 +91,33 @@ def draw_tag_quads(img_rgb: _np.ndarray, items: Iterable[dict], scale: int) -> N
         except Exception:
             continue
         color = (0, 255, 255)
-        if _cv2 is not None:  # pragma: no cover - exercised when OpenCV present
-            try:
-                _cv2.polylines(img_rgb, [_np.asarray(pts, dtype=_np.int32)], True, color, thickness=2, lineType=_cv2.LINE_8)
-                continue
-            except Exception:
-                pass
-        for i in range(len(pts)):
-            x0, y0 = pts[i]
-            x1, y1 = pts[(i + 1) % len(pts)]
-            _draw_line_numpy(img_rgb, x0, y0, x1, y1, color)
+        cv2.polylines(img_rgb, [np.asarray(pts, dtype=np.int32)], True, color, thickness=2, lineType=cv2.LINE_8)
 
 
 def apply_overlays(
-    image_rgb: _np.ndarray,
+    image_rgb: np.ndarray,
     status: Optional[dict],
     scale: int,
+    barrel_detector: Optional[object],
     aruco_detector: Optional[object],
-) -> _np.ndarray:
-    if image_rgb is None or image_rgb.ndim != 3:
-        return image_rgb
-
+) -> np.ndarray:
     out = image_rgb.copy()
 
-    items = []
-    try:
-        items = ((((status or {}).get("aivision") or {}).get("objects") or {}).get("items") or [])
-    except Exception:
-        items = []
+    items = ((((status or {}).get("aivision") or {}).get("objects") or {}).get("items") or [])
 
-    try:
-        ai_items = [item for item in items if str(item.get("type_str")) == "aiobj"]
-    except Exception:
-        ai_items = []
-    if ai_items:
-        try:
-            draw_aiobj_boxes(out, ai_items, scale)
-        except Exception:
-            pass
+    ai_items = [item for item in items if str(item.get("type_str")) == "aiobj" and
+                str(item.get("name")) not in ("OrangeBarrel", "BlueBarrel")]
+    draw_aiobj_boxes(out, ai_items, scale)
+    draw_aiobj_boxes(out, barrel_detector.detections, 1)  # ignore scale
 
-    try:
-        tag_items = [item for item in items if str(item.get("type_str")) == "tag"]
-    except Exception:
-        tag_items = []
-    if tag_items:
-        try:
-            draw_tag_quads(out, tag_items, scale)
-        except Exception:
-            pass
+    tag_items = [item for item in items if str(item.get("type_str")) == "tag"]
+    draw_tag_quads(out, tag_items, scale)
 
     if aruco_detector is not None:
         try:
             if getattr(aruco_detector, "seen_marker_ids", None):
                 maybe = aruco_detector.annotate(out, scale)
-                if isinstance(maybe, _np.ndarray) and maybe.ndim == 3:
+                if isinstance(maybe, np.ndarray) and maybe.ndim == 3:
                     out = maybe
         except Exception:
             pass

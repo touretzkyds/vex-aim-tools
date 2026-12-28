@@ -40,8 +40,8 @@ class WorldObject():
             return
         MIN_MEASUREMENT_NOISE = 5
         measurement_noise = max(MIN_MEASUREMENT_NOISE, math.sqrt(self.sensor_distance)/2)
-        if self.matched is not robot.holding:  # pose update will be done by update_held_object()
-            self.matched.pose.update(self.pose, measurement_noise)
+        #if self.matched is not robot.holding:  # pose update will be done by update_held_object()
+        self.matched.pose.update(self.pose, measurement_noise)
         if hasattr(self, 'spec'):
             self.matched.spec = self.spec
         if hasattr(self, 'marker'):
@@ -306,26 +306,17 @@ class WorldMap():
             self.make_new_wall_objects()
             self.make_new_aruco_objects()
 
-    def make_vision_object(self, spec):
-        if spec['name'] == 'OrangeBarrel':
-            obj = OrangeBarrelObj(spec)
-        elif spec['name'] == 'BlueBarrel':
-            obj = BlueBarrelObj(spec)
-        elif spec['name'] == 'SportsBall':
-            obj = SportsBallObj(spec)
-        elif spec['name'] == 'Robot':
-            obj = RobotObj(spec)
-        elif spec['name'].startswith('AprilTag'):
-            obj = AprilTagObj(spec)
-        else:
-            print(f"ERROR **** spec = {spec}")
-            return None
-        return obj
-
     def make_new_aiv_objects(self):
-        objspecs = self.robot.robot0.status['aivision']['objects']['items']
+        items = self.robot.robot0.status['aivision']['objects']['items']
+        aiv_objspecs = [item for item in items if item.get('name') not in ('OrangeBarrel', 'BlueBarrel')]
+        self.make_objects_from_specs(aiv_objspecs)
+        if self.robot.barrel_detector:
+            yolo_objspecs = self.robot.barrel_detector.detections
+            self.make_objects_from_specs(yolo_objspecs)
+
+    def make_objects_from_specs(self, objspecs):
         for spec in objspecs:
-            if spec['type_str'] == 'aiobj':
+            if spec['type_str'] in ('aiobj', 'yoloobj'):
                 base_name = spec['name']
             elif spec['type_str'] == 'tag':
                 if 0 <= spec['id'] <= 4:
@@ -346,18 +337,20 @@ class WorldMap():
             # Calculate midpoint of bottom edge, which we assume is on the floor
             height = spec['height']
             width = spec['width']
-            cx = (spec['originx'] + width/2) * AIVISION_RESOLUTION_SCALE
+            scale = AIVISION_RESOLUTION_SCALE if spec['type_str'] != 'yoloobj' else 1
+            cx = (spec['originx'] + width/2) * scale
             if isinstance(obj, BarrelObj):
                 # correct height for possible occlusion by foreground object
-                corr_height = max(height, width*1.10)
+                # corr_height = max(height, width*1.10)
+                corr_height = height
             elif isinstance(obj, AprilTagObj):
                 corr_height = min(height, width)
             else:
                 corr_height = height
-            cy = (spec['originy'] + corr_height) * AIVISION_RESOLUTION_SCALE
+            cy = (spec['originy'] + corr_height) * scale
             if isinstance(obj, AprilTagObj):
                 TAG_TO_GROUND_CORRECTION = 1.25 # should be 2.0 but empirically 1.25 works better
-                cy += corr_height * TAG_TO_GROUND_CORRECTION * AIVISION_RESOLUTION_SCALE
+                cy += corr_height * TAG_TO_GROUND_CORRECTION * scale
             hit = self.robot.kine.project_to_ground(cx, cy)
             angle = atan2(hit[1,0], hit[0,0])
             # offset hit by half the object thickness
@@ -387,6 +380,22 @@ class WorldMap():
             if self.check_spec_indicates_held(obj):
                 self.reposition_held_object(obj)
             self.candidates.append(obj)
+
+    def make_vision_object(self, spec):
+        if spec['name'] == 'OrangeBarrel':
+            obj = OrangeBarrelObj(spec)
+        elif spec['name'] == 'BlueBarrel':
+            obj = BlueBarrelObj(spec)
+        elif spec['name'] == 'SportsBall':
+            obj = SportsBallObj(spec)
+        elif spec['name'] == 'Robot':
+            obj = RobotObj(spec)
+        elif spec['name'].startswith('AprilTag'):
+            obj = AprilTagObj(spec)
+        else:
+            print(f"ERROR **** spec = {spec}")
+            return None
+        return obj
 
     def make_new_aruco_objects(self):
         camera_offset_vector = np.array([0, 0, self.robot.kine.camera_from_origin])
@@ -620,6 +629,9 @@ class WorldMap():
                 if obj not in self.missing_objects:
                     obj.is_visible = False
                     obj.is_missing = True
+                    if obj.held_by:
+                        obj.held_by.holding = None
+                        obj.held_by = None
                     self.missing_objects.append(obj)
                     #print(f'missing object: {obj}, visibility_paused={self.visibility_paused} {self.updated_objects=}')
 
@@ -712,8 +724,8 @@ class WorldMap():
     def confirm_still_holding(self):
         MIN_UNHOLDING_TIME = 0.75  # seconds
         t = time.time()
-        if (isinstance(self.robot.holding, BarrelObj) and self.robot.robot0.has_any_barrel()) or \
-            (isinstance(self.robot.holding, SportsBallObj) and self.robot.robot0.has_sports_ball()):
+        if self.robot.holding and self.robot.holding.is_visible and \
+           self.check_spec_indicates_held(self.robot.holding):
             self.last_held_time = t
         else:
             if t - self.last_held_time > MIN_UNHOLDING_TIME:
@@ -728,36 +740,37 @@ class WorldMap():
         if not isinstance(obj, (BarrelObj,SportsBallObj)):
             return False
         if isinstance(obj, BarrelObj):
-            max_left = 150
-            min_right = 460
+            max_left = 125
+            min_right = 540
+            scale = 1
         else:
             max_left = 200
             min_right = 470
+            scale = AIVISION_RESOLUTION_SCALE
         spec = obj.spec
         #print(f"left={spec['originx']*AIVISION_RESOLUTION_SCALE}  {max_left=}  " + \
         #      f"right={(spec['originx'] + spec['width']) * AIVISION_RESOLUTION_SCALE} {min_right=}")
         #
         # never seen objects acquired from map layout won't have originx
         if 'originx' in spec and \
-           spec['originx']*AIVISION_RESOLUTION_SCALE < max_left and \
-           (spec['originx'] + spec['width']) * AIVISION_RESOLUTION_SCALE > min_right:
+           spec['originx'] * scale < max_left and \
+           (spec['originx'] + spec['width']) * scale > min_right:
             return True
         else:
             return False
 
     def confirm_not_holding(self):
-        if self.robot.robot0.has_any_barrel() or self.robot.robot0.has_sports_ball():
-            held_obj = None
-            for obj in self.objects.values():
-                if obj.is_visible and self.check_spec_indicates_held(obj):
-                    held_obj = obj
-                    break
-            if held_obj:
-                print('Robot now holding', held_obj)
-                self.robot.holding = held_obj
-                held_obj.held_by = self.robot
-            else:
-                pass # print('*** Could not find held object.')
+        held_obj = None
+        for obj in self.objects.values():
+            if obj.is_visible and self.check_spec_indicates_held(obj):
+                held_obj = obj
+                break
+        if held_obj:
+            print('Robot now holding', held_obj)
+            self.robot.holding = held_obj
+            held_obj.held_by = self.robot
+        else:
+            pass # print('*** Could not find held object.')
 
     def reposition_held_object(self, obj):
         r = self.robot.kine.body_diameter/2 + obj.diameter/2
@@ -769,6 +782,20 @@ class WorldMap():
         if self.robot.holding:
             self.reposition_held_object(self.robot.holding)
 
+    def delete_object(self, spec):
+        with self._lock:
+            if isinstance(spec, WorldObj):
+                self.objects.pop(spec.name)
+                if self.robot.holding is spec:
+                    self.robot.holding = None
+            elif isinstance(spec, str):
+                obj = self.objects[spec]
+                self.objects.pop(spec)
+                if self.robot.holding is obj:
+                    self.robot.holding = None
+            else:
+                raise ValueError(spec)
+            
     def show_objects(self):
         with self._lock:
             objs = sorted(self.objects.items(), key=lambda x: x[0])

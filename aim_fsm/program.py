@@ -3,6 +3,7 @@ import time
 from typing import Any, Callable, Optional
 import re
 from importlib import __import__, reload
+from pathlib import Path
 try:
     from termcolor import cprint
 except:
@@ -14,11 +15,11 @@ import numpy as _np
 
 import vex
 from . import evbase
-
 from .evbase import EventRouter
 from .base import StateNode
 from viewer.cam_viewer import CamViewer
 from viewer.worldmap_viewer import WorldMapViewer
+from yolo.barrel_detector import YoloBarrels
 from .aruco import *
 from .worldmap import WorldMap
 from .wall_defs import default_wall_marker_dict
@@ -34,6 +35,9 @@ from . import pilot
 #from . import custom_objs
 #from .perched import *
 #from .sharedmap import *
+
+YOLO_PATH = Path(__file__).resolve().parent.parent / "yolo"
+YOLO_BARRELS_PATH = YOLO_PATH / "barrel_detector.onnx"
 
 running_fsm = None
 
@@ -102,6 +106,7 @@ class StateMachineProgram(StateNode):
         if self.aruco:
             self.robot.aruco_detector = \
                 RobotArucoDetector(self.robot, dictionary_name, aruco_marker_size, aruco_disabled_ids)
+        self.robot.barrel_detector = YoloBarrels(str(YOLO_BARRELS_PATH))
 
         self.num_particles = num_particles
         self.landmarks = landmarks
@@ -253,36 +258,16 @@ class StateMachineProgram(StateNode):
             meta["aivision"] = None
         return meta
 
-    def _resolve_status(self):
-        status = getattr(self.robot, "status", None)
-        try:
-            if status is not None and "aivision" in status:
-                return status
-        except TypeError:
-            pass
-        robot0 = getattr(self.robot, "robot0", None)
-        if robot0 is not None:
-            try:
-                status0 = getattr(robot0, "status", None)
-            except Exception:
-                status0 = None
-            try:
-                if status0 is not None and "aivision" in status0:
-                    return status0
-            except TypeError:
-                pass
-        return status
-
     def _emit_annotated_frame(self, image):
         callback = getattr(self, "annotated_image_callback", None)
         if callback is None:
             return
-        status = self._resolve_status()
-        overlay_status = status
+        overlay_status = self.robot0.status
         annotated = apply_overlays(
             image,
             overlay_status,
             int(AIVISION_RESOLUTION_SCALE) or 1,
+            self.robot.barrel_detector,
             getattr(self.robot, "aruco_detector", None),
         )
         maybe = self.user_annotate(annotated)
@@ -293,17 +278,20 @@ class StateMachineProgram(StateNode):
         callback(annotated, meta)
 
     def process_image(self,image):
-        # Aruco image processing
         gray = cv2.cvtColor(image,cv2.COLOR_RGB2GRAY)
+
+        # YOLO barrel detection
+        barrels = self.robot.barrel_detector.detect(image)
+        # Aruco image processing
         if self.aruco:
             self.robot.aruco_detector.process_image(gray)
         # Other image processors can run here if the user supplies them.
         self.user_image(image,gray)
+
         if self.annotated_image_callback is not None:
             self._emit_annotated_frame(image)
         elif self.force_annotation and (not self.robot.cam_viewer or not self.robot.cam_viewer.is_running()):
-            status = self._resolve_status()
-            overlay_status = status
+            overlay_status = self.robot0.status
             annotated = apply_overlays(
                 image,
                 overlay_status,
