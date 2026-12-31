@@ -777,15 +777,15 @@ class Celeste(StateMachineProgram):
             self.tasks = []            
 
     $setup{ # Celeste
-        Print(f"{CHARACTER_NAME} version {CHARACTER_VERSION}") =N=>
+        Print(f"{CHARACTER_NAME} version {CHARACTER_VERSION} on {self.robot.name}") =N=>
           TagDetection(True) =T(2)=>
             Say("Talk to me") =C=> loop
 
-        putdown: Say(["I'm good", "Okay then", "I'm back", "Now then"]) =C=> loop
+        putdown: Say(["Back on the ground", "Okay then", "I'm steady again", "Easy does it"]) =C=> loop
 
         loop: StateNode()
         loop =Hear()=> utterance_to_llm:AskLLM() =LLMTrans()=> check
-        # loop =T(5)=> autonomous:AskLLM("#autonomous") =LLMTrans()=> check
+        loop =T(5)=> autonomous:AskLLM("#autonomous") =LLMTrans()=> check
 
         check: self.CheckResponse()
         check =D(list)=> {dispatch, loop}

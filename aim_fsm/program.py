@@ -46,9 +46,6 @@ class StateMachineProgram(StateNode):
                  character_name = "Robot",
                  launch_cam_viewer = True,
                  launch_worldmap_viewer = True,
-                 force_annotation = False,   # set to True for annotation even without cam_viewer
-                 annotate_sdk = True,        # include annotations for SDK's object detections
-                 annotated_scale_factor = 1, # set to 1 to avoid cost of resizing images
                  annotated_image_callback: Optional[Callable[[Any, dict], None]] = None,
                  viewer_crosshairs = False,  # set to True to draw viewer crosshairs
                  speech = True,
@@ -89,9 +86,6 @@ class StateMachineProgram(StateNode):
         self.launch_cam_viewer = launch_cam_viewer
         self.viewer = None
         self.wall_marker_dict = wall_marker_dict or dict()
-        self.annotate_sdk = annotate_sdk
-        self.force_annotation = force_annotation
-        self.annotated_scale_factor = annotated_scale_factor
         self.annotated_image_callback = annotated_image_callback
         self.viewer_crosshairs = viewer_crosshairs
         self.speech = speech
@@ -249,7 +243,6 @@ class StateMachineProgram(StateNode):
             "status": status,
             "pose": getattr(self.robot, "pose", None),
             "camera_resolution": getattr(getattr(self.robot, "camera", None), "resolution", None),
-            "annotate_sdk": bool(self.annotate_sdk),
             "scale": int(AIVISION_RESOLUTION_SCALE) or 1,
         }
         try:
@@ -259,37 +252,47 @@ class StateMachineProgram(StateNode):
         return meta
 
     def _emit_annotated_frame(self, image):
-        callback = getattr(self, "annotated_image_callback", None)
-        if callback is None:
+        if self.annotated_image_callback is None:
             return
-        overlay_status = self.robot0.status
-        annotated = apply_overlays(
-            image,
-            overlay_status,
-            int(AIVISION_RESOLUTION_SCALE) or 1,
-            self.robot.barrel_detector,
-            getattr(self.robot, "aruco_detector", None),
-        )
-        maybe = self.user_annotate(annotated)
-        if isinstance(maybe, _np.ndarray) and maybe.ndim == 3:
-            annotated = maybe
+        overlay_status = self.robot.robot0.status
+        if self.robot.world_map.visibility_paused:
+            annotated = image
+        else:
+            annotated = apply_overlays(
+                image,
+                overlay_status,
+                int(AIVISION_RESOLUTION_SCALE) or 1,
+                self.robot.barrel_detector,
+                getattr(self.robot, "aruco_detector", None),
+            )
+            maybe = self.user_annotate(annotated)
+            if isinstance(maybe, _np.ndarray) and maybe.ndim == 3:
+                annotated = maybe
         self.robot.annotated_image = annotated.copy()
-        meta = self._annotated_metadata(status)
-        callback(annotated, meta)
+        meta = self._annotated_metadata(overlay_status)
+        self.annotated_image_callback(annotated, meta)
 
     def process_image(self,image):
-        gray = cv2.cvtColor(image,cv2.COLOR_RGB2GRAY)
+        if not self.robot.world_map.visibility_paused:
+            gray = cv2.cvtColor(image,cv2.COLOR_RGB2GRAY)
 
-        # YOLO barrel detection
-        barrels = self.robot.barrel_detector.detect(image)
-        # Aruco image processing
-        if self.aruco:
-            self.robot.aruco_detector.process_image(gray)
-        # Other image processors can run here if the user supplies them.
-        self.user_image(image,gray)
+            # YOLO barrel detection
+            barrels = self.robot.barrel_detector.detect(image)
+
+            # Aruco image processing
+            if self.aruco:
+                self.robot.aruco_detector.process_image(gray)
+
+            # Other image processors can run here if the user supplies them.
+            self.user_image(image,gray)
+        else:
+            #print('visibility paused')
+            self.robot.barrel_detector.clear()
+            self.robot.aruco_detector.clear()
 
         if self.annotated_image_callback is not None:
             self._emit_annotated_frame(image)
+        """
         elif self.force_annotation and (not self.robot.cam_viewer or not self.robot.cam_viewer.is_running()):
             overlay_status = self.robot0.status
             annotated = apply_overlays(
@@ -308,6 +311,7 @@ class StateMachineProgram(StateNode):
                 self.robot.annotated_image = annotated.copy()
             except Exception:
                 pass
+        """
 
 ################
 

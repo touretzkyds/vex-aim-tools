@@ -175,6 +175,9 @@ def tprint(t):
     else:
         print(t)
 
+def short_repr(vec):
+    return f'[{vec[0,0]:.1f}, {vec[1,0]:.1f}]'
+
 def rotate_point(point, center, angle):
     pointX, pointY = point
     centerX, centerY = center

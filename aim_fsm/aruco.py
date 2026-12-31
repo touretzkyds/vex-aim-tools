@@ -115,6 +115,11 @@ class RobotArucoDetector(object):
             self.corners = corners
             self.ids = ids
 
+    def clear(self):
+        with self._lock:
+            self.seen_marker_ids = []
+            self.seen_marker_objects.clear()
+
     def snapshot_seen_markers(self):
         with self._lock:
             return dict(self.seen_marker_objects)

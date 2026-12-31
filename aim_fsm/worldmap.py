@@ -40,8 +40,8 @@ class WorldObject():
             return
         MIN_MEASUREMENT_NOISE = 5
         measurement_noise = max(MIN_MEASUREMENT_NOISE, math.sqrt(self.sensor_distance)/2)
-        #if self.matched is not robot.holding:  # pose update will be done by update_held_object()
-        self.matched.pose.update(self.pose, measurement_noise)
+        if self.matched is not robot.holding:  # pose update will be done by update_held_object()
+            self.matched.pose.update(self.pose, measurement_noise)
         if hasattr(self, 'spec'):
             self.matched.spec = self.spec
         if hasattr(self, 'marker'):
@@ -286,9 +286,11 @@ class WorldMap():
             if self.visibility_paused != value:
                 self.visibility_paused = value
 
+################ World map update sequence ################
+
     def update(self):
         with self._lock:
-            if self.visibility_paused:
+            if self.visibility_paused:  # vision disabled while moving
                 return
             self.updated_objects = []
             self.make_new_objects_from_vision()
@@ -305,6 +307,91 @@ class WorldMap():
         if self.robot.aruco_detector:
             self.make_new_wall_objects()
             self.make_new_aruco_objects()
+
+    def associate_objects(self):
+        obj_types = list(set(type(obj) for obj in self.candidates))
+        for otype in obj_types:
+            self.associate_objects_of_type(otype)
+
+    def update_associated_objects(self):
+        for candidate in self.candidates:
+            if candidate.matched:
+                candidate.update_matched_object(self.robot)
+                self.updated_objects.append(candidate.matched)
+                candidate.matched.is_missing = False
+                if candidate.matched in self.missing_objects:
+                    self.missing_objects.remove(candidate.matched)
+
+    def detect_missing_objects(self):
+        for obj in self.objects.values():
+            if not isinstance(obj, (ArucoMarkerObj,WallObj,DoorwayObj)) and \
+               obj not in self.updated_objects and self.should_be_visible(obj):
+                #print(f'detect_missing_objects: {obj=} {self.missing_objects=}')
+                if obj not in self.missing_objects:
+                    obj.is_visible = False
+                    obj.is_missing = True
+                    if obj.held_by:
+                        obj.held_by.holding = None
+                        obj.held_by = None
+                        print(f'Cancelling {obj} held-by')
+                    self.missing_objects.append(obj)
+                    #print(f'missing object: {obj}, visibility_paused={self.visibility_paused} {self.updated_objects=}')
+
+    def process_unassociated_objects(self):
+        """
+        The vision system produces lots of spurious objects, so we require
+        a new object to be seen several times in successive camera frames before
+        we add it to the world map.
+        """
+        MINIMUM_TIMES_SEEN = 4
+        unassociated = [c for c in self.candidates if c.matched is None]
+        pending = list(self.pending_objects.keys())
+        COST_THRESHOLD = 50
+        if self.robot.particle_filter and \
+           self.robot.particle_filter.state != self.robot.particle_filter.LOCALIZED:
+            pass # return
+        if self.robot.particle_filter:
+            pass # print('robot.particle_filter.state=', self.robot.particle_filter.state)
+        for candidate in unassociated:
+            if isinstance(candidate, WallObj) and len(candidate.aruco_orients) == 1:
+                #print('punting on', candidate, 'from', self.objects)
+                # only one aruco isn't enough to make a new wall
+                continue
+            matches = [p for p in pending if self.association_cost(candidate,p) < COST_THRESHOLD]
+            if matches:
+                m = matches[0]
+                self.pending_objects[m] += 1
+                if self.pending_objects[m] >= MINIMUM_TIMES_SEEN:
+                    if self.reclaim_object(candidate):
+                        pass
+                    else:
+                        candidate.id = self.next_in_sequence(candidate.name)
+                        candidate.pose = PoseEstimate(candidate.pose)
+                        self.objects[candidate.id] = candidate
+                        candidate.is_visible = True
+                        print('Added', candidate)
+                        self.updated_objects.append(candidate)
+                    del self.pending_objects[m]
+                pending.remove(m)
+            else:
+                self.pending_objects[candidate] = 1
+        for p in pending:
+            print('retracted', p, '  count=', self.pending_objects[p])
+            del self.pending_objects[p]
+
+    def update_visibilities(self):
+        for obj in self.objects.values():
+            if obj not in self.updated_objects:
+                #print(f'{obj} no longer visible.  {self.updated_objects=}  {self.candidates=}')
+                obj.is_visible = False
+
+    def update_holding(self):
+        if self.robot.holding:
+            self.confirm_still_holding()
+        else:
+            self.confirm_not_holding()
+
+################ Helper functions for main update sequence ################
 
     def make_new_aiv_objects(self):
         items = self.robot.robot0.status['aivision']['objects']['items']
@@ -340,8 +427,6 @@ class WorldMap():
             scale = AIVISION_RESOLUTION_SCALE if spec['type_str'] != 'yoloobj' else 1
             cx = (spec['originx'] + width/2) * scale
             if isinstance(obj, BarrelObj):
-                # correct height for possible occlusion by foreground object
-                # corr_height = max(height, width*1.10)
                 corr_height = height
             elif isinstance(obj, AprilTagObj):
                 corr_height = min(height, width)
@@ -354,9 +439,10 @@ class WorldMap():
             hit = self.robot.kine.project_to_ground(cx, cy)
             angle = atan2(hit[1,0], hit[0,0])
             # offset hit by half the object thickness
-            if obj.__dict__.get('diameter'):
+            if getattr(obj, 'diameter', None):
                 half_diameter = obj.diameter / 2
                 increment = point(cos(angle) * half_diameter, sin(angle) * half_diameter, 0)
+                #print(f'make_objects_from_specs: {obj=} hit={short_repr(hit)} angle={angle*180/pi:.1f}deg increment={short_repr(increment)}')
                 hit += increment
             # convert to world coordinates
             robotpos = point(self.robot.pose.x, self.robot.pose.y)
@@ -364,7 +450,7 @@ class WorldMap():
             x = objpos[0][0]
             y = objpos[1][0]
             distance = ((x - self.robot.pose.x)**2 + (y - self.robot.pose.y)**2) ** 0.5
-            MAX_DISTANCE = 300 # anything further than this is a spurious detection
+            MAX_DISTANCE = 500 # anything further than this is a spurious detection
             if distance > MAX_DISTANCE:
                 continue
             obj.sensor_distance = distance
@@ -396,6 +482,184 @@ class WorldMap():
             print(f"ERROR **** spec = {spec}")
             return None
         return obj
+
+    def association_cost(self, new_obj, old_obj):
+        if isinstance(new_obj, WallObj) and len(new_obj.aruco_orients) < 2 \
+           and not new_obj.is_wall_aligned(old_obj):
+            cost = np.inf
+        else:
+            cost = ((new_obj.pose.x - old_obj.pose.x)**2 + (new_obj.pose.y - old_obj.pose.y)**2)
+        #print(f'Cost {cost=:.3f} {new_obj=} {old_obj=}')
+        return cost
+
+    def associate_objects_of_type(self, otype):
+        "Associate candidates  newly seen on this iteration with objects already established in the world map."
+        new = [c for c in self.candidates if type(c) is otype]
+        old = [o for o in self.objects.values() if type(o) is otype]
+        N_new = len(new)
+        N_old = len(old)
+        if N_old == 0:
+            return
+        costs = np.zeros([N_new,N_old])
+        if self.robot.particle_filter and \
+           self.robot.particle_filter.state != self.robot.particle_filter.LOCALIZED:
+            MAX_ACCEPTABLE_COST = np.inf
+        elif otype in (ArucoMarkerObj, WallObj, DoorwayObj):
+            MAX_ACCEPTABLE_COST = np.inf  # should adjust based on pf undertainty
+        else:
+            MAX_ACCEPTABLE_COST = 1000  # should adjust based on pf undertainty
+        for i in range(N_new):
+            for j in range(N_old):
+                if otype is ArucoMarkerObj and new[i].marker_id != old[j].marker_id:
+                    costs[i,j] = MAX_ACCEPTABLE_COST + 1
+                elif otype is AprilTagObj and new[i].tag_id != old[j].tag_id:
+                    costs[i,j] = MAX_ACCEPTABLE_COST + 1
+                else:
+                    costs[i,j] = self.association_cost(new[i], old[j])
+        # *** Greedy algorithm; replace with the Hungarian algorithm
+        for i in range(N_new):
+            bestj = costs[i,:].argmin()
+            if costs[i,bestj] < MAX_ACCEPTABLE_COST:
+                new[i].matched = old[bestj]
+                costs[:,bestj] = 1 + MAX_ACCEPTABLE_COST
+        for i in range(N_new):
+            if new[i].matched is None:
+                pass #print(f'associate_objects_of_type: {old=}  {new[i]=}  {costs[i,:]=}')
+
+    def should_be_visible(self, obj):
+        # Really crude approach for now.  Should be doing camera
+        # projection and accounting for occlusion.  In the future we
+        # should employ the depth map for occusion detection.
+        # For now, just return true if the object's bearing is within
+        # the camera field of view and the distance is not too large.
+        dx = obj.pose.x - self.robot.pose.x
+        dy = obj.pose.y - self.robot.pose.y
+        bearing = wrap_angle(atan2(dy,dx) - self.robot.pose.theta)
+        distance = (dx**2 + dy**2) ** 0.5
+        DISTANCE_THRESHOLD = 400 # mm
+        BEARING_THRESHOLD = 30 # degrees
+        result = abs(bearing)*180/pi < BEARING_THRESHOLD and distance < DISTANCE_THRESHOLD
+        return result
+
+    def reclaim_object(self, obj):
+        t = type(obj)
+        missing = [m for m in self.missing_objects if type(m) == t]
+        if hasattr(obj,'marker_id'):
+            missing = [m for m in missing if m.marker_id == obj.marker_id]
+        if hasattr(obj,'tag_id'):
+            missing = [m for m in missing if m.tag_id == obj.tag_id]
+        if len(missing) == 0:
+            return None
+        costs = [self.association_cost(obj, m) for m in missing]
+        min_index = np.argmin(costs)
+        match = missing[min_index]
+        match.is_visible = True
+        match.is_missing = False
+        match.pose = PoseEstimate(obj.pose)
+        self.updated_objects.append(match)
+        self.missing_objects.remove(match)
+        #print('reclaimed', match)
+        return match
+        
+    def next_in_sequence(self,name):
+        count = 1 + self.name_counts.get(name, 0)
+        self.name_counts[name] = count
+        return name + "." + self.to_base_26(count)
+
+    def to_base_26(self, num):
+        result = []
+        while num > 0:
+            num -= 1  # Adjust for 1-based indexing (A=1, Z=26)
+            remainder = num % 26
+            result.append(chr(remainder + ord('a')))
+            num //= 26
+            return ''.join(reversed(result))
+    
+    def confirm_still_holding(self):
+        MIN_UNHOLDING_TIME = 0.5  # seconds
+        t = time.time()
+        if self.robot.holding and self.robot.holding.is_visible and \
+           self.check_spec_indicates_held(self.robot.holding):
+            self.last_held_time = t
+        else:
+            if t - self.last_held_time > MIN_UNHOLDING_TIME:
+                # held object has been gone long enough
+                obj = self.robot.holding
+                self.robot.holding.held_by = None
+                self.robot.holding = None
+                print('No longer holding', obj)
+            else:
+                pass # wait a bit to see if held object comes back
+
+    def check_spec_indicates_held(self, obj):
+        if not isinstance(obj, (BarrelObj,SportsBallObj)):
+            return False
+        if isinstance(obj, BarrelObj):
+            max_left = 130
+            min_right = 540
+            scale = 1
+        else:
+            max_left = 200
+            min_right = 470
+            scale = AIVISION_RESOLUTION_SCALE
+        spec = obj.spec
+        # never seen objects acquired from map layout won't have originx
+        if 'originx' in spec and \
+           spec['originx'] * scale < max_left and \
+           (spec['originx'] + spec['width']) * scale > min_right:
+            return True
+        else:
+            return False
+
+    def confirm_not_holding(self):
+        held_obj = None
+        for obj in self.objects.values():
+            if obj.is_visible and self.check_spec_indicates_held(obj):
+                held_obj = obj
+                break
+        if held_obj:
+            self.robot.holding = held_obj
+            held_obj.held_by = self.robot
+            print('Robot now holding', held_obj)
+        else:
+            pass # print('*** Could not find held object.')
+
+    def reposition_held_object(self, obj):
+        r = self.robot.kine.body_diameter/2 + obj.diameter/2
+        pt = aboutZ(self.robot.pose.theta).dot(point(r,0))
+        obj.pose.x = self.robot.pose.x + pt[0,0]
+        obj.pose.y = self.robot.pose.y + pt[1,0]
+
+    def update_held_object(self):
+        if self.robot.holding:
+            self.reposition_held_object(self.robot.holding)
+
+    def delete_object(self, spec):
+        with self._lock:
+            if isinstance(spec, WorldObject):
+                self.objects.pop(spec.name)
+                if self.robot.holding is spec:
+                    self.robot.holding = None
+            elif isinstance(spec, str):
+                obj = self.objects[spec]
+                self.objects.pop(spec)
+                if self.robot.holding is obj:
+                    self.robot.holding = None
+            else:
+                raise ValueError(spec)
+            
+    def show_objects(self):
+        with self._lock:
+            objs = sorted(self.objects.items(), key=lambda x: x[0])
+            if len(objs) == 0:
+                print('No objects in the world map.\n')
+                return
+            width = max([len(x[0]) for x in objs])
+            for obj in objs:
+                print(f'{obj[0].rjust(width)}: {obj[1]}')
+            print()
+
+################ Aruco Markers, Walls, and Doorways ################
 
     def make_new_aruco_objects(self):
         camera_offset_vector = np.array([0, 0, self.robot.kine.camera_from_origin])
@@ -553,260 +817,6 @@ class WorldMap():
                 oy = obj.pose.y
                 doorways.append((obj, ((ox-dx, oy-dy), (ox+dx, oy+dy))))
         return doorways
-
-    def associate_objects(self):
-        obj_types = list(set(type(obj) for obj in self.candidates))
-        for otype in obj_types:
-            self.associate_objects_of_type(otype)
-
-    def association_cost(self, new_obj, old_obj):
-        if isinstance(new_obj, WallObj) and len(new_obj.aruco_orients) < 2 \
-           and not new_obj.is_wall_aligned(old_obj):
-            cost = np.inf
-        else:
-            cost = ((new_obj.pose.x - old_obj.pose.x)**2 + (new_obj.pose.y - old_obj.pose.y)**2)
-        return cost
-
-    def associate_objects_of_type(self, otype):
-        new = [c for c in self.candidates if type(c) is otype]
-        old = [o for o in self.objects.values() if type(o) is otype]
-        N_new = len(new)
-        N_old = len(old)
-        if N_old == 0:
-            return
-        costs = np.zeros([N_new,N_old])
-        if self.robot.particle_filter and \
-           self.robot.particle_filter.state != self.robot.particle_filter.LOCALIZED:
-            MAX_ACCEPTABLE_COST = np.inf
-        elif otype in (ArucoMarkerObj, WallObj, DoorwayObj):
-            MAX_ACCEPTABLE_COST = np.inf  # should adjust based on pf undertainty
-        else:
-            MAX_ACCEPTABLE_COST = 500  # should adjust based on pf undertainty
-        for i in range(N_new):
-            for j in range(N_old):
-                if otype is ArucoMarkerObj and new[i].marker_id != old[j].marker_id:
-                    costs[i,j] = MAX_ACCEPTABLE_COST + 1
-                elif otype is AprilTagObj and new[i].tag_id != old[j].tag_id:
-                    costs[i,j] = MAX_ACCEPTABLE_COST + 1
-                else:
-                    costs[i,j] = self.association_cost(new[i], old[j])
-        # *** Greedy algorithm; replace with the Hungarian algorithm
-        for i in range(N_new):
-            bestj = costs[i,:].argmin()
-            if costs[i,bestj] < MAX_ACCEPTABLE_COST:
-                new[i].matched = old[bestj]
-                costs[:,bestj] = 1 + MAX_ACCEPTABLE_COST
-        #print(f'{old=}  {new=}  {costs=}  {new[0].matched=}')
-
-    def update_associated_objects(self):
-        for candidate in self.candidates:
-            if candidate.matched:
-                candidate.update_matched_object(self.robot)
-                self.updated_objects.append(candidate.matched)
-                candidate.matched.is_missing = False
-                if candidate.matched in self.missing_objects:
-                    self.missing_objects.remove(candidate.matched)
-
-    def should_be_visible(self, obj):
-        # Really crude approach for now.  Should be doing camera
-        # projection and accounting for occlusion.  In the future we
-        # should employ the depth map for occusion detection.
-        # For now, just return true if the object's bearing is within
-        # the camera field of view and the distance is not too large.
-        dx = obj.pose.x - self.robot.pose.x
-        dy = obj.pose.y - self.robot.pose.y
-        bearing = wrap_angle(atan2(dy,dx) - self.robot.pose.theta)
-        distance = (dx**2 + dy**2) ** 0.5
-        DISTANCE_THRESHOLD = 400 # mm
-        BEARING_THRESHOLD = 30 # degrees
-        result = abs(bearing)*180/pi < BEARING_THRESHOLD and distance < DISTANCE_THRESHOLD
-        return result
-
-    def detect_missing_objects(self):
-        for obj in self.objects.values():
-            if not isinstance(obj, (ArucoMarkerObj,WallObj,DoorwayObj)) and \
-               obj not in self.updated_objects and self.should_be_visible(obj):
-                if obj not in self.missing_objects:
-                    obj.is_visible = False
-                    obj.is_missing = True
-                    if obj.held_by:
-                        obj.held_by.holding = None
-                        obj.held_by = None
-                    self.missing_objects.append(obj)
-                    #print(f'missing object: {obj}, visibility_paused={self.visibility_paused} {self.updated_objects=}')
-
-    def process_unassociated_objects(self):
-        """
-        The vision system produces lots of spurious objects, so we require
-        a new object to be seen 6 times in successive camera frames before
-        we add it to the world map.
-        """
-        unassociated = [c for c in self.candidates if c.matched is None]
-        pending = list(self.pending_objects.keys())
-        COST_THRESHOLD = 50
-        if self.robot.particle_filter and \
-           self.robot.particle_filter.state != self.robot.particle_filter.LOCALIZED:
-            pass # return
-        if self.robot.particle_filter:
-            pass # print('robot.particle_filter.state=', self.robot.particle_filter.state)
-        for candidate in unassociated:
-            if isinstance(candidate, WallObj) and len(candidate.aruco_orients) == 1:
-                #print('punting on', candidate, 'from', self.objects)
-                # only one aruco isn't enough to make a new wall
-                continue
-            matches = [p for p in pending if self.association_cost(candidate,p) < COST_THRESHOLD]
-            if matches:
-                m = matches[0]
-                self.pending_objects[m] += 1
-                if self.pending_objects[m] >= 6:
-                    if self.reclaim_object(candidate):
-                        pass
-                    else:
-                        candidate.id = self.next_in_sequence(candidate.name)
-                        candidate.pose = PoseEstimate(candidate.pose)
-                        self.objects[candidate.id] = candidate
-                        candidate.is_visible = True
-                        print('Added', candidate)
-                        self.updated_objects.append(candidate)
-                    del self.pending_objects[m]
-                pending.remove(m)
-            else:
-                self.pending_objects[candidate] = 1
-        for p in pending:
-            #print('retracted', p, '  count=', self.pending_objects[p])
-            del self.pending_objects[p]
-
-    def reclaim_object(self, obj):
-        t = type(obj)
-        missing = [m for m in self.missing_objects if type(m) == t]
-        if hasattr(obj,'marker_id'):
-            missing = [m for m in missing if m.marker_id == obj.marker_id]
-        if hasattr(obj,'tag_id'):
-            missing = [m for m in missing if m.tag_id == obj.tag_id]
-        if len(missing) == 0:
-            return None
-        costs = [self.association_cost(obj, m) for m in missing]
-        min_index = np.argmin(costs)
-        match = missing[min_index]
-        match.is_visible = True
-        match.is_missing = False
-        match.pose = PoseEstimate(obj.pose)
-        self.updated_objects.append(match)
-        self.missing_objects.remove(match)
-        #print('reclaimed', match)
-        return match
-        
-    def next_in_sequence(self,name):
-        count = 1 + self.name_counts.get(name, 0)
-        self.name_counts[name] = count
-        return name + "." + self.to_base_26(count)
-
-    def to_base_26(self, num):
-        result = []
-        while num > 0:
-            num -= 1  # Adjust for 1-based indexing (A=1, Z=26)
-            remainder = num % 26
-            result.append(chr(remainder + ord('a')))
-            num //= 26
-            return ''.join(reversed(result))
-    
-    def update_visibilities(self):
-        for obj in self.objects.values():
-            if obj not in self.updated_objects:
-                obj.is_visible = False
-
-    def update_holding(self):
-        if self.robot.holding:
-            self.confirm_still_holding()
-        else:
-            self.confirm_not_holding()
-
-    def confirm_still_holding(self):
-        MIN_UNHOLDING_TIME = 0.75  # seconds
-        t = time.time()
-        if self.robot.holding and self.robot.holding.is_visible and \
-           self.check_spec_indicates_held(self.robot.holding):
-            self.last_held_time = t
-        else:
-            if t - self.last_held_time > MIN_UNHOLDING_TIME:
-                # held object has been gone long enough
-                print('No longer holding', self.robot.holding)
-                self.robot.holding.held_by = None
-                self.robot.holding = None
-            else:
-                pass # wait a bit to see if held object comes back
-
-    def check_spec_indicates_held(self, obj):
-        if not isinstance(obj, (BarrelObj,SportsBallObj)):
-            return False
-        if isinstance(obj, BarrelObj):
-            max_left = 125
-            min_right = 540
-            scale = 1
-        else:
-            max_left = 200
-            min_right = 470
-            scale = AIVISION_RESOLUTION_SCALE
-        spec = obj.spec
-        #print(f"left={spec['originx']*AIVISION_RESOLUTION_SCALE}  {max_left=}  " + \
-        #      f"right={(spec['originx'] + spec['width']) * AIVISION_RESOLUTION_SCALE} {min_right=}")
-        #
-        # never seen objects acquired from map layout won't have originx
-        if 'originx' in spec and \
-           spec['originx'] * scale < max_left and \
-           (spec['originx'] + spec['width']) * scale > min_right:
-            return True
-        else:
-            return False
-
-    def confirm_not_holding(self):
-        held_obj = None
-        for obj in self.objects.values():
-            if obj.is_visible and self.check_spec_indicates_held(obj):
-                held_obj = obj
-                break
-        if held_obj:
-            print('Robot now holding', held_obj)
-            self.robot.holding = held_obj
-            held_obj.held_by = self.robot
-        else:
-            pass # print('*** Could not find held object.')
-
-    def reposition_held_object(self, obj):
-        r = self.robot.kine.body_diameter/2 + obj.diameter/2
-        pt = aboutZ(self.robot.pose.theta).dot(point(r,0))
-        obj.pose.x = self.robot.pose.x + pt[0,0]
-        obj.pose.y = self.robot.pose.y + pt[1,0]
-
-    def update_held_object(self):
-        if self.robot.holding:
-            self.reposition_held_object(self.robot.holding)
-
-    def delete_object(self, spec):
-        with self._lock:
-            if isinstance(spec, WorldObj):
-                self.objects.pop(spec.name)
-                if self.robot.holding is spec:
-                    self.robot.holding = None
-            elif isinstance(spec, str):
-                obj = self.objects[spec]
-                self.objects.pop(spec)
-                if self.robot.holding is obj:
-                    self.robot.holding = None
-            else:
-                raise ValueError(spec)
-            
-    def show_objects(self):
-        with self._lock:
-            objs = sorted(self.objects.items(), key=lambda x: x[0])
-            if len(objs) == 0:
-                print('No objects in the world map.\n')
-                return
-            width = max([len(x[0]) for x in objs])
-            for obj in objs:
-                print(f'{obj[0].rjust(width)}: {obj[1]}')
-            print()
-
 
 
 ################ LLM interface ################

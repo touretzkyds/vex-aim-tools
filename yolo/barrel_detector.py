@@ -9,7 +9,7 @@ class YoloBarrels:
     def __init__(self, path, size=(640, 480), conf=0.25, iou=0.7, agnostic=False):
         self.net = cv2.dnn.readNetFromONNX(path)
         self.size, self.conf, self.iou, self.agnostic = size, conf, iou, agnostic
-        self.detections = list()
+        self.detections = []
 
     def detect(self, image):
         h0, w0 = image.shape[:2]
@@ -40,3 +40,6 @@ class YoloBarrels:
                           'score': int(100*conf[i])})
         self.detections = found
         return found
+
+    def clear(self):
+        self.detections = []
