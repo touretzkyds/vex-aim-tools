@@ -63,6 +63,8 @@ class Robot():
         self.frame_count = 0    # camera images received so far
         self.moving_frame = 0   # last camera image when robot was moving
         self.status = self.robot0._ws_status_thread.current_status['robot']
+        if 'name' not in self.status:  # vexOS version is less than 1.0.4
+            self.status['name'] = "AIM-ROBOT"
         if len(self.status['name']) == 7 and self.status['name'][0:3] == 'AIM':
             self.name = 'AIM-' + self.status["unique_id"][2:]
         else:
